@@ -224,10 +224,18 @@ def main():
     # writing spvrw::Something() for a function that is NOT in spvrw (C2039). The check
     # above cannot see it, because it only looks at names that ARE declared inside.
     bogus = []
+    # The third mistake, and the one that broke the v24 build: `spvrw::X` written at a
+    # line where the namespace has not been DECLARED yet. The name exists, so the check
+    # above is happy, but MSVC cannot resolve `spvrw` there at all (C2653: "spvrw is not
+    # a class or namespace name", followed by C3861 "identifier not found"). Only the
+    # position matters: text before the opening line cannot see anything inside it.
+    early = []
     for i, line in enumerate(lines):
         code = strip_noise(line)
         for m in re.finditer(r'\b%s::(\w+)\b' % NSPACE, code):
-            if m.group(1) not in names:
+            if i < start:
+                early.append((i + 1, m.group(1)))
+            elif m.group(1) not in names:
                 bogus.append((i + 1, m.group(1)))
 
     for kind, line, name, other in split_errors:
@@ -244,12 +252,19 @@ def main():
         print('note: %s is defined twice, in anonymous namespaces starting at lines %s '
               '(legal, but they are two different objects)' % (name, ', '.join(map(str, owners))))
 
-    if not problems and not bogus and not split_errors:
+    if not problems and not bogus and not early and not split_errors:
         print('OK: every %s symbol used outside the namespace is qualified or forwarded '
               '(%s names checked), and no global is split across anonymous namespaces'
               % (NSPACE, len(names)))
         return 0
 
+    if early:
+        print('FAIL: %s::X used BEFORE namespace %s is declared (MSVC C2653/C3861):' % (NSPACE, NSPACE))
+        for line, name in early:
+            print('  dllmain.cpp(%d): %s::%s   (namespace opens at line %d)'
+                  % (line, NSPACE, name, start + 1))
+        print('\nFix: move the use below the namespace, or forward the value out of it\n'
+              '(a function defined after the namespace that returns what you need).')
     if bogus:
         print('FAIL: qualified as %s::X but X does not exist inside namespace %s:' % (NSPACE, NSPACE))
         for line, name in bogus:

@@ -2421,13 +2421,6 @@ namespace {
         if (g_spvCfg.dumpLookupInput != 0)
             LogLine("SPIRV: DumpLookupInput=%d - dumping modules next to this log (0 = off, -1 = every module)",
                 g_spvCfg.dumpLookupInput);
-        // What a rewritten ray now answers. Every summary counted a rewritten module the
-        // same way in v21, v23 and v24, so without this line a screenshot cannot be tied
-        // to a build - and v23's zeroed directions were invisible for exactly that reason.
-        if (g_spvCfg.rewriteRayQuery)
-            LogLine("SPIRV: ray reads answer T=%.0f, type=triangle, bary=1/3, front=true, proceed=false; direction/origin are the shader's own (%s)",
-                spvrw::MakeRayMissReplyFallback().distance,
-                g_spvCfg.brightness != 1.0f ? "post-process gain is on" : "no post-process gain");
     }
 
     // Blocking, thread-safe: other threads must WAIT for the ini to be read, otherwise shaders created at the
@@ -8128,6 +8121,14 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
     if (si.deny && si.rqOnly && g_spvCfg.rewriteRayQuery) {
         std::string err;
         static volatile LONG rwOk = 0, rwFail = 0;
+        // What a rewritten ray answers. Every summary counts a rewritten module the same
+        // way in v21, v23 and v24, so without this line a screenshot cannot be tied to a
+        // build - and v23's zeroed directions were invisible for exactly that reason.
+        // Printed once, and only when a rewrite really happens.
+        static volatile LONG rqBannerDone = 0;
+        if (InterlockedExchange(&rqBannerDone, 1) == 0)
+            LogLine("SPIRV: ray reads answer T=%.0f, type=triangle, bary=1/3, front=true, proceed=false; direction/origin are the shader's own (BrightnessGain=%.2f)",
+                spvrw::MakeRayMissReplyFallback().distance, g_spvCfg.brightness);
         if (spvrw::StripRayQuery(code, nWords, rewritten, err)) {
             // Preserve every non-RayQuery capability. StripRayQuery() is responsible for
             // removing only declarations made obsolete by the RayQuery rewrite.
