@@ -142,12 +142,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v25";
+    constexpr const char* kProxyVersion = "v26";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "the imaginary hit distance is adjustable (RayMissDistance): what reads as nearby geometry becomes shadow, so this is the black-patch knob | test: tools/spv_rq_test.py";
+    constexpr const char* kProxyBuildNotes = "RayMissMode chooses hit or miss: a hit makes the shader look up a material that is not there (dark, fades with distance), a miss sends it down the sky/ambient path | test: tools/spv_rq_test.py";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2115,6 +2115,18 @@ namespace {
         // building. This is the only value that changes what the screenshots show, so it
         // is adjustable without a rebuild.
         float rayMissDistance = 1000.0f;
+        // Hit or miss. This is the bigger of the two knobs:
+        //   0 = HIT  - the ray reports an intersection at rayMissDistance. The shader takes
+        //            its "hit" path, rebuilds the hit point as origin + direction * T and
+        //            looks up whatever is there. Nothing is there, so that path can only
+        //            return a dark contribution - which is what the tarp in the screenshots
+        //            shows.
+        //   1 = MISS - the ray reports "nothing hit" but still FORWARDS the ray's own
+        //            direction and origin. The shader then takes its sky/ambient path, which
+        //            is a real lit value rather than a failed lookup. v21 used this idea but
+        //            zeroed the direction, so the sky lookup became NaN and the zones stayed
+        //            black; the direction fix landed in v24.
+        int rayMissMode = 0;
         int tryVariants = 1;       // if the driver crashes/rejects a module, retry with workaround variants
         int keepCode = 1;
         int traceReplacementShaders = 0; // bounded tracing for modules loaded from spv_replace
@@ -2351,6 +2363,12 @@ namespace {
             GetPrivateProfileStringW(L"spirv", L"RayMissDistance", L"1000", mm, 64, path);
             const double md = wcstod(mm, nullptr);
             g_spvCfg.rayMissDistance = (md >= 0.0 && md <= 1.0e6) ? static_cast<float>(md) : 1000.0f;
+        }
+        {
+            wchar_t ms[32]{};
+            GetPrivateProfileStringW(L"spirv", L"RayMissMode", L"0", ms, 32, path);
+            const long mv = wcstol(ms, nullptr, 10);
+            g_spvCfg.rayMissMode = (mv == 1) ? 1 : 0;
         }
         {
             wchar_t bb[64]{};
@@ -4920,18 +4938,21 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         //   6024 Barycentrics          6025 FrontFace       6026 CandidateAABBOpaque
         //   6027/6028 object ray dir/origin   6029/6030 world ray dir/origin
         //   6031/6032 object<->world matrices
-        auto kindForOp = [](uint32_t op) -> int {
+        auto kindForOp = [](uint32_t op, bool miss) -> int {
             switch (op) {
             // 0 = zero, 1 = the hit distance, 2 = normal z, 3 = one third, 4 = one
             case 4477: return 0;   // Proceed: NO more candidates. Must stay false, or the
                                    // shader's traversal loop never ends.
-            case 4479: return 4;   // IntersectionType = triangle (1), i.e. a real hit
-            case 6018: return 1;   // IntersectionT = the hit distance
-            case 6024: return 3;   // Barycentrics = (1/3, 1/3)
-            case 6025: return 4;   // FrontFace = true
+            // Everything that describes the INTERSECTION reads the same "nothing hit" in
+            // miss mode: type 0, distance 0, no front face, nothing solid. That is the
+            // combination the shaders test with `if (type == 0) return sky;`.
+            case 4479: return miss ? 0 : 4;   // IntersectionType: 0 = none, 1 = triangle
+            case 6018: return miss ? 0 : 1;   // IntersectionT: 0 = no hit, else the distance
+            case 6024: return miss ? 0 : 3;   // Barycentrics: meaningless on a miss
+            case 6025: return miss ? 0 : 4;   // FrontFace: false on a miss
             case 6019: case 6020: case 6021: case 6022: case 6023: return 0;
             case 6016: case 6017: return 0;
-            case 6026: return 4;   // CandidateAABBOpaque = true: the "candidate" is solid
+            case 6026: return miss ? 0 : 4;   // CandidateAABBOpaque
             // Direction and origin are forwarded from the initialiser in pass 2b, never
             // built here; these never reach this function.
             case 6027: case 6028: case 6029: case 6030: return 0;
@@ -4999,7 +5020,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                     continue;
                 }
             }
-            uint32_t cv = constFor(resultType, kindForOp(I.op));
+            uint32_t cv = constFor(resultType, kindForOp(I.op, g_spvCfg.rayMissMode == 1));
             if (!cv) {
                 // A type no constant can be built for (a matrix, say). OpConstantNull is
                 // legal for any type made of scalars, vectors, matrices and arrays, and it
@@ -8148,8 +8169,9 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
         // Printed once, and only when a rewrite really happens.
         static volatile LONG rqBannerDone = 0;
         if (InterlockedExchange(&rqBannerDone, 1) == 0)
-            LogLine("SPIRV: ray reads answer T=%.1f (RayMissDistance), type=triangle, bary=1/3, front=true, proceed=false; direction/origin are the shader's own (BrightnessGain=%.2f)",
-                g_spvCfg.rayMissDistance, g_spvCfg.brightness);
+            LogLine("SPIRV: ray reads answer %s, T=%.1f, direction/origin are the shader's own (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",
+                g_spvCfg.rayMissMode == 1 ? "MISS (type=0, the sky/ambient path)" : "HIT (type=triangle)",
+                g_spvCfg.rayMissDistance, g_spvCfg.rayMissMode, g_spvCfg.rayMissDistance, g_spvCfg.brightness);
         if (spvrw::StripRayQuery(code, nWords, rewritten, err)) {
             // Preserve every non-RayQuery capability. StripRayQuery() is responsible for
             // removing only declarations made obsolete by the RayQuery rewrite.

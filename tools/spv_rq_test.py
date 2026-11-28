@@ -105,8 +105,8 @@ struct SpvOpDesc { uint16_t op; const char* kinds; };
 // One runtime setting is read by the rewrite. The harness supplies it so the code
 // extracted from dllmain.cpp compiles unchanged, and the test varies it to check
 // the configured value really reaches the emitted constants.
-struct SpvConfigStub { float rayMissDistance; };
-static SpvConfigStub g_spvCfg = { 1000.0f };
+struct SpvConfigStub { float rayMissDistance; int rayMissMode; };
+static SpvConfigStub g_spvCfg = { 1000.0f, 0 };
 namespace spvrw {
 '''
     footer = r'''
@@ -234,6 +234,8 @@ int main(int argc, char** argv) {
     char* wantPath = argv[Verbose ? 3 : 2];   // "id=value" lines the fixture expects
     const int distArg = Verbose ? 4 : 3;
     if (argc > distArg) g_spvCfg.rayMissDistance = static_cast<float>(atof(argv[distArg]));
+    const int modeArg = Verbose ? 5 : 4;
+    if (argc > modeArg) g_spvCfg.rayMissMode = atoi(argv[modeArg]);
     std::vector<uint32_t> out;
     if (!Run(inPath, out)) return 1;
     printf("rewrite ok: %zu words\n", out.size());
@@ -317,7 +319,7 @@ class Asm:
         return out
 
 
-def fixture_textured():
+def fixture_textured(mode=0):
     """The shape that matters: a traversal loop reading distance, barycentrics,
     hit type and front face - i.e. a lighting shader."""
     a = Asm()
@@ -370,12 +372,22 @@ def fixture_textured():
 
     # What the rewritten module must contain: distance 1000.0f, hit type 1,
     # barycentrics 1/3 each, front face true, and Proceed false so the loop ends.
-    want = [
-        (hdist, 0x447A0000, 'float'),       # 1000.0f, the default RayMissDistance
-        (htype, 1, 'int'),
-        (hfront, 1, 'booltrue'),
-        (proceed, 0, 'boolfalse'),
-    ]
+    if mode == 1:
+        # MISS: every intersection read says "nothing hit", so the shader takes its
+        # sky/ambient path instead of looking up a material that is not there.
+        want = [
+            (hdist, 0x00000000, 'float'),   # T = 0
+            (htype, 0, 'int'),              # IntersectionType = none
+            (hfront, 0, 'boolfalse'),       # no front face
+            (proceed, 0, 'boolfalse'),
+        ]
+    else:
+        want = [
+            (hdist, 0x447A0000, 'float'),   # 1000.0f, the default RayMissDistance
+            (htype, 1, 'int'),
+            (hfront, 1, 'booltrue'),
+            (proceed, 0, 'boolfalse'),
+        ]
     return a.words(), want
 
 
@@ -491,11 +503,12 @@ def main():
             return 1
 
         failures = 0
-        for name, builder, distance in (('traversal loop', fixture_textured, None),
-                                        ('RayMissDistance=3', fixture_textured, 3.0),
-                                        ('ray direction', fixture_ray_direction, None),
-                                        ('types without a constant', fixture_unsupported, None)):
-            words, want = builder()
+        for name, builder, distance, mode in (('traversal loop (HIT)', fixture_textured, None, 0),
+                                              ('RayMissDistance=3', fixture_textured, 3.0, 0),
+                                              ('traversal loop (MISS)', fixture_textured, None, 1),
+                                              ('ray direction', fixture_ray_direction, None, 0),
+                                              ('types without a constant', fixture_unsupported, None, 0)):
+            words, want = builder(mode) if builder is fixture_textured else builder()
             if distance is not None:
                 # Same module, different ini value: the distance constant must follow.
                 bits = struct.unpack('<I', struct.pack('<f', distance))[0]
@@ -508,9 +521,8 @@ def main():
             want_path.write_text('\n'.join('%d %d %s' % w for w in want) + '\n')
             print('--- %s' % name)
             # Harness takes the module path; copy it next to the exe input name.
-            cmd = [str(exe), str(mod), str(want_path)]
-            if distance is not None:
-                cmd.append(repr(distance))
+            cmd = [str(exe), str(mod), str(want_path), repr(distance if distance is not None else 1000.0)]
+            cmd.append(str(mode))
             proc = subprocess.run(cmd, capture_output=True, text=True)
             sys.stdout.write(proc.stdout)
             if proc.returncode != 0:
