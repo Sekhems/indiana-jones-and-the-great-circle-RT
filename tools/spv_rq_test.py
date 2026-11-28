@@ -102,6 +102,11 @@ def build_harness(path: pathlib.Path):
 #include <vector>
 #include <algorithm>
 struct SpvOpDesc { uint16_t op; const char* kinds; };
+// One runtime setting is read by the rewrite. The harness supplies it so the code
+// extracted from dllmain.cpp compiles unchanged, and the test varies it to check
+// the configured value really reaches the emitted constants.
+struct SpvConfigStub { float rayMissDistance; };
+static SpvConfigStub g_spvCfg = { 1000.0f };
 namespace spvrw {
 '''
     footer = r'''
@@ -227,6 +232,8 @@ int main(int argc, char** argv) {
     Verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
     char* inPath = argv[Verbose ? 2 : 1];
     char* wantPath = argv[Verbose ? 3 : 2];   // "id=value" lines the fixture expects
+    const int distArg = Verbose ? 4 : 3;
+    if (argc > distArg) g_spvCfg.rayMissDistance = static_cast<float>(atof(argv[distArg]));
     std::vector<uint32_t> out;
     if (!Run(inPath, out)) return 1;
     printf("rewrite ok: %zu words\n", out.size());
@@ -364,7 +371,7 @@ def fixture_textured():
     # What the rewritten module must contain: distance 1000.0f, hit type 1,
     # barycentrics 1/3 each, front face true, and Proceed false so the loop ends.
     want = [
-        (hdist, 0x447A0000, 'float'),       # 1000.0f
+        (hdist, 0x447A0000, 'float'),       # 1000.0f, the default RayMissDistance
         (htype, 1, 'int'),
         (hfront, 1, 'booltrue'),
         (proceed, 0, 'boolfalse'),
@@ -484,10 +491,16 @@ def main():
             return 1
 
         failures = 0
-        for name, builder in (('traversal loop', fixture_textured),
-                              ('ray direction', fixture_ray_direction),
-                              ('types without a constant', fixture_unsupported)):
+        for name, builder, distance in (('traversal loop', fixture_textured, None),
+                                        ('RayMissDistance=3', fixture_textured, 3.0),
+                                        ('ray direction', fixture_ray_direction, None),
+                                        ('types without a constant', fixture_unsupported, None)):
             words, want = builder()
+            if distance is not None:
+                # Same module, different ini value: the distance constant must follow.
+                bits = struct.unpack('<I', struct.pack('<f', distance))[0]
+                want = [(wid, bits, kind) if kind == 'float' else (wid, val, kind)
+                        for wid, val, kind in want]
             mod = tmp / (name.replace(' ', '_') + '.spv')
             write_module(mod, words)
             # The proxy reads the module from disk; feed it through a file.
@@ -495,8 +508,10 @@ def main():
             want_path.write_text('\n'.join('%d %d %s' % w for w in want) + '\n')
             print('--- %s' % name)
             # Harness takes the module path; copy it next to the exe input name.
-            proc = subprocess.run([str(exe), str(mod), str(want_path)],
-                                  capture_output=True, text=True)
+            cmd = [str(exe), str(mod), str(want_path)]
+            if distance is not None:
+                cmd.append(repr(distance))
+            proc = subprocess.run(cmd, capture_output=True, text=True)
             sys.stdout.write(proc.stdout)
             if proc.returncode != 0:
                 failures += 1

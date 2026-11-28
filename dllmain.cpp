@@ -142,12 +142,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v24";
+    constexpr const char* kProxyVersion = "v25";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "ray reads keep the ray's OWN direction/origin; v23 answered them with zero, which blackens sky and ambient | test: tools/spv_rq_test.py";
+    constexpr const char* kProxyBuildNotes = "the imaginary hit distance is adjustable (RayMissDistance): what reads as nearby geometry becomes shadow, so this is the black-patch knob | test: tools/spv_rq_test.py";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2109,6 +2109,12 @@ namespace {
         int dumpRewriteFail = 3;   // dump first N shaders rejected by ray-query rewrite or FP16/INT16 lowering
         int useReplacements = 1;   // load replacement shaders from spv_replace\\spv_<hash>.spv
         float brightness = 1.0f;   // post-process gain on the final image (1.0 = off)
+        // What an imaginary "hit" is made of. The distance decides how much the hit is
+        // treated as nearby geometry: 1000 says "far away, fade to ambient", 0 says "right
+        // here" - which some lighting paths turn into a shadow, i.e. a black patch under a
+        // building. This is the only value that changes what the screenshots show, so it
+        // is adjustable without a rebuild.
+        float rayMissDistance = 1000.0f;
         int tryVariants = 1;       // if the driver crashes/rejects a module, retry with workaround variants
         int keepCode = 1;
         int traceReplacementShaders = 0; // bounded tracing for modules loaded from spv_replace
@@ -2340,6 +2346,12 @@ namespace {
         InterlockedExchange(&g_uniformShaderProfile, rd(L"UniformShaderProfile", 0));
         g_spvCfg.forceVirtualRtByDefault = rd(L"ForceVirtualRt", 0);
         g_spvCfg.tryVariants = rd(L"TryVariants", 1);
+        {
+            wchar_t mm[64]{};
+            GetPrivateProfileStringW(L"spirv", L"RayMissDistance", L"1000", mm, 64, path);
+            const double md = wcstod(mm, nullptr);
+            g_spvCfg.rayMissDistance = (md >= 0.0 && md <= 1.0e6) ? static_cast<float>(md) : 1000.0f;
+        }
         {
             wchar_t bb[64]{};
             GetPrivateProfileStringW(L"spirv", L"BrightnessGain", L"1.0", bb, 64, path);
@@ -4712,6 +4724,16 @@ inline bool LowerFp16Alu(const uint32_t* in, size_t n, std::vector<uint32_t>& ou
         float normal[3];  // world-space normal of the imaginary surface
         float bary[2];    // barycentric coordinates inside the imagined triangle
     };
+    // The distance is not a constant of the rewrite: it is what decides whether the hit
+    // reads as "far away, fade to ambient" or "right here, therefore shadowed", and that
+    // is exactly the difference the screenshots show. It comes from the ini.
+    inline RayMissReply MakeRayMissReply(float distance) {
+        RayMissReply r{};
+        r.distance = distance;
+        r.normal[0] = 0.0f; r.normal[1] = 0.0f; r.normal[2] = 1.0f;
+        r.bary[0] = 0.333333f; r.bary[1] = 0.333333f;
+        return r;
+    }
     inline RayMissReply MakeRayMissReplyFallback() {
         RayMissReply r{};
         r.distance = 1000.0f;
@@ -4809,7 +4831,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         std::unordered_map<uint64_t, uint32_t> constCache;
         // One OpConstant for a scalar type, returning its result id.
         auto emitScalarConst = [&](uint32_t ty, int kind, uint32_t& idOut) -> bool {
-            const RayMissReply reply = MakeRayMissReplyFallback();
+            const RayMissReply reply = MakeRayMissReply(g_spvCfg.rayMissDistance);
             idOut = 0;
             auto fi = tt.floatWidth.find(ty);
             if (fi != tt.floatWidth.end()) {
@@ -4900,21 +4922,20 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         //   6031/6032 object<->world matrices
         auto kindForOp = [](uint32_t op) -> int {
             switch (op) {
-            // 0 = zero, 1 = the far hit distance, 2 = normal z, 3 = one third, 4 = one
+            // 0 = zero, 1 = the hit distance, 2 = normal z, 3 = one third, 4 = one
             case 4477: return 0;   // Proceed: NO more candidates. Must stay false, or the
                                    // shader's traversal loop never ends.
             case 4479: return 4;   // IntersectionType = triangle (1), i.e. a real hit
-            case 6018: return 1;   // IntersectionT = the far distance
+            case 6018: return 1;   // IntersectionT = the hit distance
             case 6024: return 3;   // Barycentrics = (1/3, 1/3)
             case 6025: return 4;   // FrontFace = true
             case 6019: case 6020: case 6021: case 6022: case 6023: return 0;
             case 6016: case 6017: return 0;
             case 6026: return 4;   // CandidateAABBOpaque = true: the "candidate" is solid
-            // The ray itself. A hit at infinity is reported at a fixed distance, so the
-            // direction and origin the shader would use to reconstruct the hit point are
-            // not ours to invent; zero keeps the arithmetic finite and well typed.
+            // Direction and origin are forwarded from the initialiser in pass 2b, never
+            // built here; these never reach this function.
             case 6027: case 6028: case 6029: case 6030: return 0;
-            case 6031: case 6032: return 0;   // matrices: no constant, falls back to OpUndef
+            case 6031: case 6032: return 0;   // matrices: no constant, falls back to Null
             default: return 0;
             }
         };
@@ -8127,8 +8148,8 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
         // Printed once, and only when a rewrite really happens.
         static volatile LONG rqBannerDone = 0;
         if (InterlockedExchange(&rqBannerDone, 1) == 0)
-            LogLine("SPIRV: ray reads answer T=%.0f, type=triangle, bary=1/3, front=true, proceed=false; direction/origin are the shader's own (BrightnessGain=%.2f)",
-                spvrw::MakeRayMissReplyFallback().distance, g_spvCfg.brightness);
+            LogLine("SPIRV: ray reads answer T=%.1f (RayMissDistance), type=triangle, bary=1/3, front=true, proceed=false; direction/origin are the shader's own (BrightnessGain=%.2f)",
+                g_spvCfg.rayMissDistance, g_spvCfg.brightness);
         if (spvrw::StripRayQuery(code, nWords, rewritten, err)) {
             // Preserve every non-RayQuery capability. StripRayQuery() is responsible for
             // removing only declarations made obsolete by the RayQuery rewrite.
