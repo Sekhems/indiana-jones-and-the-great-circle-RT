@@ -277,6 +277,20 @@ int main(int argc, char** argv) {
                 Expect(okv, "composite carries the ray's own components");
             } else if (!strcmp(kind, "boolfalse")) {
                 Expect(HasValue(out, (uint32_t)id, 0, 0), "boolean constant is false");
+            } else if (!strcmp(kind, "compositebary")) {
+                // "<id> compositebary <firstBits>": the barycentrics must be (1,0,0) - the
+                // first vertex of the invented triangle - and not the centre (1/3,1/3,0).
+                // The component ids must be resolved from the composite's own operand
+                // list: CompositeValues() already returns VALUES, and comparing those
+                // against the expected numbers is the whole check.
+                const uint32_t src = CopySource(out, (uint32_t)id);
+                std::vector<uint32_t> comps;
+                bool okb = src && CompositeValues(out, src, comps) && comps.size() == 3;
+                if (okb) okb = comps[0] == (uint32_t)val && comps[1] == 0u && comps[2] == 0u;
+                if (Verbose && okb == false && !comps.empty())
+                    printf("  bary got (%u, %u, %u) expected (%u, 0, 0)\n", comps[0],
+                        comps.size() > 1 ? comps[1] : 0, comps.size() > 2 ? comps[2] : 0, (uint32_t)val);
+                Expect(okb, "barycentrics point at the first vertex of the invented triangle");
             }
         }
         fclose(f);
@@ -371,7 +385,16 @@ def fixture_textured(mode=0):
     a.inst(B, 56, [])
 
     # What the rewritten module must contain: distance 1000.0f, hit type 1,
-    # barycentrics 1/3 each, front face true, and Proceed false so the loop ends.
+    # barycentrics (1,0,0) - the first vertex of the invented triangle, NOT 1/3 each -
+    # front face true, and Proceed false so the loop ends.
+    #
+    # Why the barycentrics matter: the invented hit reports a normal AND barycentrics. If
+    # the barycentrics claim "the centre of a triangle" while the normal is a fixed
+    # (0,0,1), the shader interpolates per-vertex attributes from a normal that is not the
+    # one the surface has, and the invented surface ends up lit dead-on by every light -
+    # an unshaded, black-looking patch wherever the ray is traced. (1,0) means "you are on
+    # the first vertex", so interpolating anything there returns that vertex's own value,
+    # which is the same +Z this reply reports as the normal.
     if mode == 1:
         # MISS: every intersection read says "nothing hit", so the shader takes its
         # sky/ambient path instead of looking up a material that is not there.
@@ -388,6 +411,13 @@ def fixture_textured(mode=0):
             (hfront, 1, 'booltrue'),
             (proceed, 0, 'boolfalse'),
         ]
+        # The barycentrics are the point of the invented surface: (1,0,0) means "you are
+        # on the first vertex", so a shader that interpolates anything there gets that
+        # vertex's own value. Two separate 1/3 literals (the v24..v29 answer) claimed "the
+        # centre of the triangle" while the normal was a fixed (0,0,1) - the invented
+        # surface was then lit dead-on by every light and read as a black, charred patch.
+        # The fixture asserts the components themselves, so this cannot regress silently.
+        want.append((hbary, 0x3F800000, 'compositebary'))
     return a.words(), want
 
 

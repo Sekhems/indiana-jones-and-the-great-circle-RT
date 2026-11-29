@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v29";
+    constexpr const char* kProxyVersion = "v30";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "the pipeline cache and the adaptive compile lock are now OPT-IN (both default to the v27 behaviour), nothing calls the driver from DllMain any more, a refused graphics batch is named in the log instead of looking like success, and the out-of-memory report says how full the heap is";
+    constexpr const char* kProxyBuildNotes = "the surface the rewrite invents for a ray now has one consistent shape: the normal it reports and the barycentrics it reports describe the same point of the same triangle, so the sky and the sun shade it instead of leaving a black patch where a shadow ray was traced";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -4769,21 +4769,37 @@ inline bool LowerFp16Alu(const uint32_t* in, size_t n, std::vector<uint32_t>& ou
         float normal[3];  // world-space normal of the imaginary surface
         float bary[2];    // barycentric coordinates inside the imagined triangle
     };
+    // The "hit" the rewrite invents has a shape, and the shader asks about that shape in
+    // several places - normal, barycentrics, interpolation weights. A component that only
+    // SOME of those answers respect makes the shader disagree with itself. Concretely: a
+    // constant normal of (0,0,1) with barycentrics of (1/3,1/3) turned every invented hit
+    // into a surface whose "interpolated" normal was ONE of its own components, i.e. a hit
+    // lit dead-on by every light. That is a surface the sky and the sun do not shade, and
+    // it reads on screen as a black, charred zone in exactly the places where an
+    // occlusion/reflection ray is traced. Here the invented surface is defined once:
+    //   normal  = +Z
+    //   bary    = (1,0), i.e. the first vertex of the imagined triangle - so interpolating
+    //             ANY per-vertex attribute at these coordinates returns that vertex's own
+    //             value, whatever the shader happens to interpolate
+    // The first vertex carries the same +Z normal, so every path agrees.
+    constexpr float kRayMissNormalZ = 1.0f;
+    constexpr float kRayMissBary0 = 1.0f;
+    constexpr float kRayMissBary1 = 0.0f;
     // The distance is not a constant of the rewrite: it is what decides whether the hit
     // reads as "far away, fade to ambient" or "right here, therefore shadowed", and that
     // is exactly the difference the screenshots show. It comes from the ini.
     inline RayMissReply MakeRayMissReply(float distance) {
         RayMissReply r{};
         r.distance = distance;
-        r.normal[0] = 0.0f; r.normal[1] = 0.0f; r.normal[2] = 1.0f;
-        r.bary[0] = 0.333333f; r.bary[1] = 0.333333f;
+        r.normal[0] = 0.0f; r.normal[1] = 0.0f; r.normal[2] = kRayMissNormalZ;
+        r.bary[0] = kRayMissBary0; r.bary[1] = kRayMissBary1;
         return r;
     }
     inline RayMissReply MakeRayMissReplyFallback() {
         RayMissReply r{};
         r.distance = 1000.0f;
-        r.normal[0] = 0.0f; r.normal[1] = 0.0f; r.normal[2] = 1.0f;
-        r.bary[0] = 0.333333f; r.bary[1] = 0.333333f;
+        r.normal[0] = 0.0f; r.normal[1] = 0.0f; r.normal[2] = kRayMissNormalZ;
+        r.bary[0] = kRayMissBary0; r.bary[1] = kRayMissBary1;
         return r;
     }
 
@@ -4875,7 +4891,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // type<<32|kind -> the id of a module-scope constant that holds that value
         std::unordered_map<uint64_t, uint32_t> constCache;
         // One OpConstant for a scalar type, returning its result id.
-        auto emitScalarConst = [&](uint32_t ty, int kind, uint32_t& idOut) -> bool {
+        auto emitScalarConst = [&](uint32_t ty, int kind, uint32_t& idOut, uint32_t baryComponent = 0) -> bool {
             const RayMissReply reply = MakeRayMissReply(g_spvCfg.rayMissDistance);
             idOut = 0;
             auto fi = tt.floatWidth.find(ty);
@@ -4887,6 +4903,10 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                 case 2: v = reply.normal[2]; break;                // normal pointing at the viewer
                 case 3: v = reply.bary[0]; break;                  // barycentrics at the centre
                 case 4: v = 1.0f; break;                           // "yes", "hit", "front face"
+                // Barycentrics of the invented hit: (kRayMissBary0, kRayMissBary1, 0). The
+                // vector case below reuses this per-component, so the two floats cannot
+                // drift apart from the constants the normal is built from.
+                case 5: v = (baryComponent == 0) ? kRayMissBary0 : ((baryComponent == 1) ? kRayMissBary1 : 0.0f); break;
                 default: v = 0.0f; break;
                 }
                 uint32_t bits = 0; memcpy(&bits, &v, 4);
@@ -4942,7 +4962,10 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             std::vector<uint32_t> comps;
             for (uint32_t c = 0; c < count; ++c) {
                 uint32_t cid = 0;
-                if (!emitScalarConst(compTy, kind, cid)) return 0;
+                // kind 5 (the miss barycentrics) is per-component: index 0 gets
+                // kRayMissBary0, 1 gets kRayMissBary1 and every further one 0, which is the
+                // third number a vec3 barycentric needs.
+                if (!emitScalarConst(compTy, kind, cid, c)) return 0;
                 comps.push_back(cid);
             }
             id = bound++;
@@ -4975,7 +4998,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // combination the shaders test with `if (type == 0) return sky;`.
             case 4479: return miss ? 0 : 4;   // IntersectionType: 0 = none, 1 = triangle
             case 6018: return miss ? 0 : 1;   // IntersectionT: 0 = no hit, else the distance
-            case 6024: return miss ? 0 : 3;   // Barycentrics: meaningless on a miss
+            // Barycentrics: kind 5 = the miss reply's own coordinates, NOT one third. The
+            // invented triangle's first vertex is the whole reason the other answers agree
+            // with each other (see RayMissReply), so both components come from that one
+            // place instead of being two separate literals.
+            case 6024: return miss ? 0 : 5;
             case 6025: return miss ? 0 : 4;   // FrontFace: false on a miss
             case 6019: case 6020: case 6021: case 6022: case 6023: return 0;
             case 6016: case 6017: return 0;
@@ -8792,9 +8819,11 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
         // Printed once, and only when a rewrite really happens.
         static volatile LONG rqBannerDone = 0;
         if (InterlockedExchange(&rqBannerDone, 1) == 0)
-            LogLine("SPIRV: ray reads answer %s, T=%.1f, direction/origin are the shader's own (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",
+            LogLine("SPIRV: ray reads answer %s, T=%.1f, normal=(0,0,1), barycentrics=(%.1f,%.1f,0) - the invented hit is the first vertex of an imaginary triangle, so every per-vertex lookup agrees with the normal it reports; direction/origin are the shader's own (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",
                 g_spvCfg.rayMissMode == 1 ? "MISS (type=0, the sky/ambient path)" : "HIT (type=triangle)",
-                g_spvCfg.rayMissDistance, g_spvCfg.rayMissMode, g_spvCfg.rayMissDistance, g_spvCfg.brightness);
+                g_spvCfg.rayMissDistance,
+                static_cast<double>(spvrw::kRayMissBary0), static_cast<double>(spvrw::kRayMissBary1),
+                g_spvCfg.rayMissMode, g_spvCfg.rayMissDistance, g_spvCfg.brightness);
         if (spvrw::StripRayQuery(code, nWords, rewritten, err)) {
             // Preserve every non-RayQuery capability. StripRayQuery() is responsible for
             // removing only declarations made obsolete by the RayQuery rewrite.
