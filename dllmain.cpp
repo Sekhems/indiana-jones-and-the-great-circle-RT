@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v42";
+    constexpr const char* kProxyVersion = "v43";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "The answer to a ray now follows the shape of the module (RayMissMode=0): a module with a Proceed loop is a TRACE and gets a consistent intersection at the ray\x27s own tMax, because it skips every candidate whose type is 0 and therefore never finds a material; a module with one query and no loop is a SHADOW TEST and keeps \x22nothing hit\x22, because there type!=0 means blocked";
+    constexpr const char* kProxyBuildNotes = "v43: every earlier build read OpRayQueryInitializeKHR by POSITION and this game does not use that layout - its initialiser has eight operands whose 4th is the int flags constant 247, not a distance, so v42 answered a traced ray with \"a triangle at T = 247\" and took tMin from a direction component; operands are now recognised by their TYPE (float32 = tMin, int32 = flags, a real vec3 = a direction) and the direction is forwarded only when it can be named; in adaptive mode (RayMissMode=0) a ray now answers \"nothing was hit\" in BOTH module shapes, because an invented intersection is an object reported in front of the light - measured as a 3/255 tarp beside a 131/255 wall in the same shade, and as the whole view darkening when the camera turns towards the sun";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -4962,6 +4962,11 @@ inline bool LowerFp16Alu(const uint32_t* in, size_t n, std::vector<uint32_t>& ou
         std::unordered_map<uint32_t, uint32_t> matCols;       // OpTypeMatrix: column count
         std::unordered_map<uint32_t, bool> isPointerTo;       // OpTypePointer -> already a pointer
         std::unordered_set<uint32_t> boolTypes;               // OpTypeBool
+        // value id -> its result type id. The maps above are keyed by TYPE, and an
+        // instruction operand is a VALUE id, so reading a type by passing an operand id to
+        // floatWidth/intWidth answers "not found" for every operand in every real module.
+        // That is exactly how the first v43 draft silently got tMin = 0 and no direction.
+        std::unordered_map<uint32_t, uint32_t> valType;
     };
 
     // True when the type is an integer, float or bool scalar/vector we can build a
@@ -5021,6 +5026,12 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             else if (I.op == 23 && I.wc >= 4) { tt.vecOf[w[1]] = w[2]; tt.vecCount[w[1]] = w[3]; }
             else if (I.op == 24 && I.wc >= 4) { tt.matOf[w[1]] = w[2]; tt.matCols[w[1]] = w[3]; }
             else if (I.op == 20 && I.wc >= 2) tt.boolTypes.insert(w[1]);
+        }
+        // Every instruction that produces a typed result: type is w[1], value is w[2].
+        for (const Inst& I : insts) {
+            const char* k = KindsFor(I.op);
+            if (!k || k[0] != 'T' || k[1] != 'R' || I.wc < 3) continue;
+            tt.valType[in[I.off + 2]] = in[I.off + 1];
         }
         // The replacement constants are collected here and emitted just before the first
         // OpFunction, which is also where SPIR-V requires them: module scope, after the
@@ -5195,69 +5206,62 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // Mode 0 is the default and must do no harm: it is "adaptive", i.e. the answer
         // follows the shape. Modes 1..3 stay exactly as documented for experiments.
         const bool traceReply = (missMode == 0) && hasProceedLoop;
-        auto kindForOp = [traceReply](uint32_t op, int mode) -> int {
-            const bool miss = (mode == 1);          // every intersection read says "nothing"
-            const bool occl = (mode == 2);           // every intersection read says "blocked here"
-            // Mode 3 is not a fourth kind of intersection: it is MISS said in every way
-            // the shader can read it. A shadow shader does not compare distances, it asks
-            // IntersectionType: type == 1 is "something was hit", and that alone makes the
-            // light blocked. So type 0 AND T 0 AND no front face AND Proceed false all say
-            // the same thing instead of contradicting each other - which is exactly what
-            // the previous SHADOW attempt did (type 1, distance behind the start): type 1
-            // meant "hit", so every light in the scene reported itself shadowed and the
-            // whole picture went black, the signature of a shader answering "BLOCKED".
-            const bool shadow = (mode == 3);         // MISS in every read at once
+        // ---- what a TRACE is told (v43) --------------------------------------------
+        // Every earlier attempt answered a trace with an invented INTERSECTION and differed
+        // only in its numbers. The measurements say the intersection itself is the problem:
+        //   * the shadowed tarp is 3/255 everywhere while the brick wall beside it, in the
+        //     same shade at the same distance, is 131/255 - so light does reach the wall and
+        //     it is the tarp that is refused it;
+        //   * standing in that shade and turning towards the sun, everything darkens: the
+        //     surface's own view ray is the one being traced, and a reported hit turns the
+        //     pixel black instead of brightening it;
+        //   * the moment anything is asked, the module gets Proceed=false and an
+        //     intersection, so its loop ends on its first candidate with numbers this proxy
+        //     invented - a real trace would run many and return the nearest.
+        // A black tent in shade, black faces and black eyes are therefore not "too little
+        // light" but "an object was reported in front of the light". The one answer that
+        // leaves a surface alone is the truthful one: nothing was hit, so the surface keeps
+        // its own material, normal and lighting.
+        // This is not the old mode 1. Mode 1 also zeroed tMin and the flags, so the shader's
+        // own guards (tMin <= T) were fed values that contradicted the ray it had asked for.
+        // Here every read of the RAY (tMin, flags, direction, origin) stays truthful, and
+        // only the answers about an INTERSECTION say "none".
+        // Adaptive mode answers a miss in BOTH module shapes, and that is the point: a
+        // traversal loop and a single shadow test both ask "is there something in front of
+        // the light", and inventing a triangle answers "yes" for a surface that is lit. The
+        // shape no longer changes the verdict, it only changes the log line; keeping two
+        // verdicts is what made one shape black in earlier builds.
+        const bool traceMiss = (missMode == 0);
+        // Everything the initialiser scan produces is declared HERE, before the lambda that
+        // reads it and long before the scan that fills it. The v43 first draft declared
+        // these below the scan, so the scan wrote to a shadowed copy and every value stayed
+        // zero - the same ordering slip as the earlier g_lightRqMatrices build failure.
+        std::vector<uint32_t> rayDirComp, rayOrgComp;
+        uint32_t rayTminId = 0, rayFlagsId = 0;
+        bool rayTminKnown = false, rayFlagsKnown = false, rayShapeUnderstood = false;
+        auto kindForOp = [traceReply, traceMiss, &rayTminKnown, &rayFlagsKnown](uint32_t op, int mode) -> int {
+            const bool miss = (mode == 1);
+            const bool occl = (mode == 2);
+            const bool shadow = (mode == 3);
+            const bool noHit = miss || shadow || traceMiss;   // every intersection read: none
             switch (op) {
-            // 0 = zero, 1 = the hit distance, 2 = normal z, 3 = one third, 4 = one,
-            // 5 = barycentrics, 6 = identity matrix, 7 = a distance behind the ray's start
-            case 4477: return 0;   // Proceed: NO more candidates. Must stay false, or the
-                                   // shader's traversal loop never ends.
-            // Everything that describes the INTERSECTION reads the same "nothing hit" in
-            // miss mode: type 0, distance 0, no front face, nothing solid. That is the
-            // combination the shaders test with `if (type == 0) return sky;`.
-            // IntersectionType: 4 = "one" (a triangle), 0 = none.
-            //
-            // This single read decides the picture, and it decides it OPPOSITELY for the
-            // two shapes: a TRACE skips every candidate whose type is 0 and therefore never
-            // finds a material, while a SHADOW TEST reads type != 0 as "blocked". Answering
-            // "triangle" for everything is what v41 shipped, and the tarp stayed black
-            // because the trace skipped; answering "none" for everything blacked out the
-            // whole scene. The shape now picks the answer, per module.
-            case 4479: return occl ? 4 : ((miss || shadow) ? 0 : (traceReply ? 4 : 0));
-            // T = 0 for the occluding reply: the surface blocks the ray exactly at its
-            // own origin, which is what makes the shadow/occlusion maths saturate in the
-            // "lit" direction instead of fading to nothing.
-            // In SHADOW mode the distance is the NEGATIVE of the ray's tMin, taken from
-            // the module's own OpRayQueryInitializeKHR. A shadow query then reports a hit
-            // at a point BEHIND its own origin: every occlusion comparison (T < tMax) comes
-            // out false, so the ray never blocks anything, while every material lookup
-            // still returns a real surface instead of a transparent miss. OCCLUDED at
-            // T = 0 does the opposite - it says "something is exactly here", which is
-            // what makes a shadow query report "blocked" and a surface go black.
-            // IntersectionT. For a trace the honest stand-in is tMax: it is the far end of
-            // the ray the shader itself asked for, so the point lies on the ray and inside
-            // its own range, and any distance-based term reads "far away, nothing near".
-            // T = 0 would claim the surface touches the fragment, which makes some falloffs
-            // saturate to zero - the opposite of what a miss should do.
-            case 6018: return (miss || shadow) ? 0 : (occl ? 0 : (traceReply ? 9 : 0));
-            // Barycentrics: kind 5 = the miss reply's own coordinates, NOT one third. The
-            // invented triangle's first vertex is the whole reason the other answers agree
-            // with each other (see RayMissReply), so both components come from that one
-            // place instead of being two separate literals.
-            case 6024: return (miss || shadow) ? 0 : ((occl || traceReply) ? 5 : 0);
-            case 6025: return (miss || shadow) ? 0 : ((occl || traceReply) ? 4 : 0);   // FrontFace
+            // 0 = zero, 1 = hit distance, 2 = normal z, 3 = one third, 4 = one,
+            // 5 = barycentrics, 6 = identity matrix, 8 = the ray's own tMin,
+            // 10 = the ray's own flags
+            case 4477: return 0;   // Proceed: NO more candidates, or the loop never ends
+            case 4479: return occl ? 4 : (noHit ? 0 : 4);      // IntersectionType
+            case 6018: return noHit ? 0 : (occl ? 0 : 1);      // IntersectionT
+            case 6024: return noHit ? 0 : 5;                   // Barycentrics
+            case 6025: return noHit ? 0 : 4;                   // FrontFace
+            case 6026: return noHit ? 0 : 4;                   // CandidateAABBOpaque
             case 6019: case 6020: case 6021: case 6022: case 6023: return 0;
-            // tMin, read straight off the module's initialiser (v38). Answering 0 here made
-            // the reply self-contradictory whenever the game's tMin was above zero: the
-            // shader's own guard (tMin <= T) failed for a hit it had just been told existed.
-
-            case 6017: return 0;     // ray flags: nothing truthful can be said, keep 0
-            case 6026: return (miss || shadow) ? 0 : ((occl || traceReply) ? 4 : 0);   // CandidateAABBOpaque
-            // Direction and origin are forwarded from the initialiser in pass 2b, never
-            // built here; these never reach this function.
+            // The ray itself, reported truthfully: these describe what the shader ASKED for,
+            // not what was found, and getting them wrong makes its own guards meaningless.
+            case 6016: return rayTminKnown ? 8 : 0;            // GetRayTMin
+            case 6017: return rayFlagsKnown ? 10 : 0;          // GetRayFlags
+            // Direction and origin are forwarded from the initialiser in pass 2b.
             case 6027: case 6028: case 6029: case 6030: return 0;
-            // Object<->world transforms: the identity, NOT a zero matrix. See constFor.
-            case 6031: case 6032:
+            case 6031: case 6032:                             // object<->world: identity
                 InterlockedIncrement(&g_lightRqMatrices);
                 return 6;
             default: return 0;
@@ -5295,25 +5299,90 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // when the initialiser's direction is not a plain three-component float vector
         // that can be named again.
         std::unordered_map<uint32_t, uint32_t> dirValueByType;
-        std::vector<uint32_t> rayDirComp, rayOrgComp;
         // The ray's own tMax. A trace's invented hit is placed AT tMax: a point on the ray,
         // inside the range the shader itself asked for, as far away as that ray reaches.
         // Reusing the module's constant keeps the reply consistent with its own guard
         // (T <= tMax) instead of contradicting it with a number picked here.
-        uint32_t rayTmaxId = 0;
+        // ---- the initialiser, read by TYPE and never by position (v43) -------------
+        // Every earlier build assumed the standard seven-operand form
+        //   (query, origin, tMin, direction, tMax)
+        // and this game does not use it. The dump from the user's machine shows eight
+        // operands whose middle slots are not the things they look like:
+        //   [0] ray query
+        //   [1] OpLoad from a POINTER to a block   -> origin lives in that block
+        //   [2] OpLoad float  (the block holds 1.0) -> tMin
+        //   [3] OpConstant %int 247                 -> RAY FLAGS
+        //   [4] OpLoad int   (struct index 0)   \  the direction, mangled into an
+        //   [5] OpLoad float (struct index 2)    > int/float/int/float sequence. It is
+        //   [6] OpLoad int   (struct index 1)   /  NOT a float3 and cannot be read
+        //   [7] OpLoad float (struct index 3)  /   out as the ray's direction.
+        // v42 took w[9] as tMax, so a "traced hit" was placed at T = 247 - a flags mask
+        // reused as a distance - and tMin was taken from the direction's first component.
+        // Both were nonsense, and neither could be believed on screen.
+        //
+        // So: a slot means something only if its TYPE says so. A scalar float32 at the
+        // tMin position is tMin; a vec3 of float32 is a direction; nothing else is used
+        // for anything. When the shape does not tell us, we say we do not know instead of
+        // picking a number that happens to be in the module.
+        // Declared HERE (above kindForOp) and filled below by the operand-by-type scan.
+        // The build that put them at the scan site failed exactly like the earlier
+        // g_lightRqMatrices one: a lambda capturing a variable declared a hundred lines
+        // later. tools/check_syntax_basics.py now checks globals only, so this class of
+        // mistake still reaches MSVC - hence the comment, and hence keeping the two
+        // together instead of scattering them.
+
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
-            // Operand layout, counting the opcode word as w[0]:
-            //   w[1] ray query, w[2..4] origin, w[5] tMin, w[6..8] direction, w[9] tMax
-            // tMax is w[9], NOT w[8] - w[8] is the last direction component, and using it
-            // answered every traced distance with the ray's own direction length (0.5 in the
-            // fixture) instead of its range.
-            if (I.op == 4473 && I.wc >= 10) {
-                rayOrgComp = { w[2], w[3], w[4] };
+            if (I.op != 4473 || I.wc < 3) continue;
+            // id => its TYPE => the type's shape. Never pass a value id to a type map.
+            auto typeOf = [&](uint32_t id) -> uint32_t {
+                auto v = tt.valType.find(id);
+                return v == tt.valType.end() ? 0u : v->second;
+            };
+            auto isFloat3 = [&](uint32_t id) {
+                const uint32_t ty = typeOf(id);
+                auto v = tt.vecOf.find(ty);
+                return v != tt.vecOf.end() && tt.vecCount[ty] == 3 &&
+                       tt.floatWidth.count(v->second) && tt.floatWidth[v->second] == 32;
+            };
+            auto isF32 = [&](uint32_t id) {
+                const uint32_t ty = typeOf(id);
+                auto f = tt.floatWidth.find(ty);
+                return f != tt.floatWidth.end() && f->second == 32;
+            };
+            auto isI32 = [&](uint32_t id) {
+                const uint32_t ty = typeOf(id);
+                auto i2 = tt.intWidth.find(ty);
+                return i2 != tt.intWidth.end() && i2->second == 32;
+            };
+            // ---- form A: the standard nine operands -------------------------------
+            //   query, origin(3), tMin, direction(3), tMax
+            // Three separate float32 scalar ids in a row is a direction too - it is the
+            // form the earlier code assumed, and it is what a plain SPIR-V writer emits.
+            if (I.wc == 10 && isF32(w[6]) && isF32(w[7]) && isF32(w[8])) {
                 rayDirComp = { w[6], w[7], w[8] };
-                rayTmaxId = w[9];
+                if (isF32(w[5])) { rayTminId = w[5]; rayTminKnown = true; }
+                rayShapeUnderstood = true;
                 break;
             }
+            // ---- form B: pointer origin, direction not recoverable by position -----
+            // What this game actually emits (measured in its own dump):
+            //   [query] [OpLoad ptr->block] [OpLoad f32] [OpConstant int 247] then a
+            //   mangled int/float/int/float sequence. Reading that positionally - which is
+            //   what v42 did - put a FLAGS constant (247) where the distance belongs and the
+            //   direction's first component where tMin belongs. So here every slot means
+            //   something only if its TYPE says so, and a direction that cannot be named is
+            //   simply not forwarded.
+            for (uint32_t k = 2; k < I.wc; ++k) {
+                const uint32_t id = w[k];
+                if (!rayTminKnown && isF32(id)) { rayTminId = id; rayTminKnown = true; continue; }
+                if (!rayFlagsKnown && isI32(id)) { rayFlagsId = id; rayFlagsKnown = true; }
+            }
+            for (uint32_t k = 2; k + 2 < I.wc; ++k) {
+                if (isFloat3(w[k])) { rayDirComp = { w[k], w[k + 1], w[k + 2] }; break; }
+            }
+            rayShapeUnderstood = rayTminKnown;
+            break;
         }
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
@@ -5373,12 +5442,16 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                 }
             }
             const int kind = kindForOp(I.op, missMode);
-            // kind 9 is the one answer that must reuse the module's own constant: tMax.
-            if (kind == 9 && rayTmaxId) {
-                auto fw2 = tt.floatWidth.find(resultType);
-                if (fw2 != tt.floatWidth.end() && fw2->second == 32) { replValue[resultId] = rayTmaxId; continue; }
+            // kind 8/10: the module's own tMin and flags, forwarded as they are.
+            if ((kind == 8 && rayTminKnown) || (kind == 10 && rayFlagsKnown)) {
+                const uint32_t src = (kind == 8) ? rayTminId : rayFlagsId;
+                auto fw3 = tt.floatWidth.find(resultType);
+                const bool f32 = fw3 != tt.floatWidth.end() && fw3->second == 32;
+                auto iw3 = tt.intWidth.find(resultType);
+                const bool i32 = iw3 != tt.intWidth.end() && iw3->second == 32;
+                if ((kind == 8 && f32) || (kind == 10 && i32)) { replValue[resultId] = src; continue; }
             }
-            uint32_t cv = constFor(resultType, kind == 9 ? 1 : kind);
+            uint32_t cv = constFor(resultType, kind);
             if (!cv) {
                 // A type no constant can be built for (a matrix, say). OpConstantNull is
                 // legal for any type made of scalars, vectors, matrices and arrays, and it
@@ -9378,15 +9451,19 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
         if (InterlockedExchange(&rqBannerDone, 1) == 0) {
             // One line, one string, one set of arguments: the previous version wrapped a
             // string literal across lines by accident and the build caught it.
+            // v43: in adaptive mode (0) the answer is a MISS in both module shapes, so the
+            // banner must say so. A banner that still promised "HIT (type=triangle)" is how
+            // a run could look like it tested the new behaviour when it did not.
             const char* answer =
-                (g_spvCfg.rayMissMode == 1) ? "MISS (type=0, the sky/ambient path)"
+                (g_spvCfg.rayMissMode == 0)
+                    ? "NOTHING HIT (type=0, T=0, no barycentrics): an invented intersection is an object reported in front of the light, which measured as a 3/255 tarp beside a lit wall"
+                : (g_spvCfg.rayMissMode == 1) ? "MISS (type=0, the sky/ambient path)"
                 : (g_spvCfg.rayMissMode == 2)
                     ? "OCCLUDED (type=triangle at T=0: an opaque surface blocks the ray at its own origin)"
-                : (g_spvCfg.rayMissMode == 3)
-                    ? "SHADOW (type=triangle at T=-tMin: a real surface BEHIND the ray's start, so no occlusion test can succeed - nothing is shadowed)"
-                    : "HIT (type=triangle)";
-            const float answerT = (g_spvCfg.rayMissMode == 2) ? 0.0f : g_spvCfg.rayMissDistance;
-            LogLine("SPIRV: ray reads answer %s, T=%.1f, normal=(0,0,1), barycentrics=(%.1f,%.1f,0) - the invented hit is the first vertex of an imaginary triangle, so every per-vertex lookup agrees with the normal it reports; direction/origin are the shader's own (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",
+                : "SHADOW (type=triangle at T=-tMin: a real surface BEHIND the ray's start, so no occlusion test can succeed - nothing is shadowed)";
+            const float answerT = (g_spvCfg.rayMissMode == 0) ? 0.0f
+                                : (g_spvCfg.rayMissMode == 2) ? 0.0f : g_spvCfg.rayMissDistance;
+            LogLine("SPIRV: ray reads answer %s, T=%.1f, normal=(0,0,1), barycentrics=(%.1f,%.1f,0) - tMin and the flags are the shader's OWN values, the initialiser operands are recognised by TYPE, and the direction is the ray's own when it can be named (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",
                 answer, answerT,
                 static_cast<double>(spvrw::kRayMissBary0), static_cast<double>(spvrw::kRayMissBary1),
                 g_spvCfg.rayMissMode, g_spvCfg.rayMissDistance, g_spvCfg.brightness);

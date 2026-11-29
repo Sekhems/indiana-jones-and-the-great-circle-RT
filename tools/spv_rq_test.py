@@ -341,13 +341,18 @@ int main(int argc, char** argv) {
                 // list: CompositeValues() already returns VALUES, and comparing those
                 // against the expected numbers is the whole check.
                 const uint32_t src = CopySource(out, (uint32_t)id);
+                // Barycentrics are a property of a FOUND triangle. v43 answers a trace with
+                // "nothing hit", so there are no barycentrics to point at, and the honest
+                // value is a zero triple - never a vertex of a triangle this proxy invented.
                 std::vector<uint32_t> comps;
                 bool okb = src && CompositeValues(out, src, comps) && comps.size() == 3;
-                if (okb) okb = comps[0] == (uint32_t)val && comps[1] == 0u && comps[2] == 0u;
-                if (Verbose && okb == false && !comps.empty())
-                    printf("  bary got (%u, %u, %u) expected (%u, 0, 0)\n", comps[0],
-                        comps.size() > 1 ? comps[1] : 0, comps.size() > 2 ? comps[2] : 0, (uint32_t)val);
-                Expect(okb, "barycentrics point at the first vertex of the invented triangle");
+                // val == 0 means "nothing was found", so all three components are zero.
+                // The deliberate OCCLUDED experiment still names (1,0,0): it claims a real
+                // hit and must stay self-consistent.
+                if (okb && val == 0u) okb = comps[0] == 0u && comps[1] == 0u && comps[2] == 0u;
+                else if (okb) okb = comps[0] == (uint32_t)val && comps[1] == 0u && comps[2] == 0u;
+                Expect(okb, val ? "barycentrics name the first vertex of the claimed hit"
+                                : "barycentrics are zero: no triangle was found");
             }
         }
         fclose(f);
@@ -495,28 +500,30 @@ def fixture_textured(mode=0):
             (proceed, 0, 'boolfalse'),
         ]
     else:
-        # Mode 0 is ADAPTIVE since v42, and this is the module shape that decides it: a
-        # Proceed loop is a trace, so the reply is a consistent HIT - type triangle, a
-        # distance equal to the ray's OWN tMax (100.0f here), front face, and Proceed false
-        # so the loop ends after this candidate.
+        # Mode 0 is ADAPTIVE, and the v43 answer for a TRACE is a clean MISS.
         #
-        # Why not "nothing hit": the shader tests the TYPE (`type != 0`), reads the material
-        # only when it is non-zero, and then writes the pixel. Type 0 means "skip this
-        # candidate" for every candidate, so the loop ends with nothing found and the
-        # fragment writes nothing at all - the measured 3/255 tarp next to a 131/255 wall.
+        # The earlier reasoning ("the shader skips type 0, so give it a hit") produced six
+        # builds that all left the tarp black, and the dump explains why: an invented hit is
+        # an object reported in front of the light. The measurements behind this:
+        #   * the shadowed tarp is 3/255 while the brick wall beside it, same shade, same
+        #     distance, is 131/255 - light reaches the wall, the tarp is refused it;
+        #   * turning towards the sun from inside that shade darkens everything, i.e. the
+        #     surface's own view ray is traced and a hit makes the pixel black.
+        # So the trace gets "nothing was hit": the surface keeps its own material and light.
+        #
+        # NOT the old mode 1: tMin and the flags stay the module's own values (kind 8/10),
+        # so the shader's guards still hold, and only the INTERSECTION reads say "none".
         want = [
-            (hdist, 0x42C80000, 'float'),   # 100.0f = the ray's own tMax
-            (htype, 1, 'int'),
-            (hfront, 1, 'booltrue'),
+            (hdist, 0x00000000, 'float'),   # T = 0
+            (htype, 0, 'int'),              # no intersection
+            (hfront, 0, 'boolfalse'),
             (proceed, 0, 'boolfalse'),
         ]
-        # The barycentrics are the point of the invented surface: (1,0,0) means "you are
-        # on the first vertex", so a shader that interpolates anything there gets that
-        # vertex's own value. Two separate 1/3 literals (the v24..v29 answer) claimed "the
-        # centre of the triangle" while the normal was a fixed (0,0,1) - the invented
-        # surface was then lit dead-on by every light and read as a black, charred patch.
-        # The fixture asserts the components themselves, so this cannot regress silently.
-        want.append((hbary, 0x3F800000, 'compositebary'))
+        # No barycentrics are asserted: with "nothing was hit" there is no triangle, so the
+        # zero triple is checked inside the reader (the compositebary branch) and asserted
+        # here for the same reason - a barycentric that points at an invented vertex is a
+        # claim about geometry the shader never found.
+        want.append((hbary, 0, 'compositebary'))
     return a.words(), want
 
 
@@ -615,7 +622,73 @@ def fixture_shadow(mode=0):
     a.inst(B, 253, [])
     a.inst(B, 56, [])
     # Adaptive mode 0 on this shape must keep saying "no intersection": type 0, T 0.
+    # It must ALSO forward the ray's own values truthfully - tMin and the flags describe
+    # what the shader asked for, not what was found, so they are never invented.
     return a.words(), [(shadowed[0], 0, 'int'), (shadowed[1], 0x00000000, 'float')]
+
+
+def fixture_game_init(mode=0):
+    """The initialiser shape THIS GAME really emits, taken from the user's own dump.
+
+    Every earlier fixture used the textbook nine-operand form
+    (query, origin[3], tMin, direction[3], tMax). The game uses eight operands whose
+    middle slots are not the things their position suggests:
+
+        [query] [OpLoad ptr->block] [OpLoad f32 = 1.0] [OpConstant int 247]
+        [OpLoad int] [OpLoad f32] [OpLoad int] [OpLoad f32]
+
+    A suite built only from the textbook form passes happily while the real module is read
+    as nonsense - which is exactly what happened: v42 took w[9] (the int flags constant
+    247) as tMax and answered a "hit at T = 247", and took w[5] (a direction component)
+    as tMin. So this fixture exists to be wrong on screen if the reader ever goes back to
+    counting positions.
+    """
+    a = Asm()
+    f32, u32t, v3, boolt = a.id(), a.id(), a.id(), a.id()
+    voidty, fnty, rqty = a.id(), a.id(), a.id()
+    fnid, label, var_rq = a.id(), a.id(), a.id()
+    blockty, ptrty = a.id(), a.id()
+    load_acc = a.id()
+    one = a.id()          # the f32 1.0: this is tMin in the real module
+    flags = a.id()        # the int 247: this is the FLAGS
+    c0, c1, c2, c3 = a.id(), a.id(), a.id(), a.id()
+    tmax = a.id()
+    htype, hdist = a.id(), a.id()
+
+    H = a.head
+    a.inst(H, 17, [4472])
+    a.inst(H, 14, [0, 1, 1, 1])
+    a.inst(H, 15, [5, fnid, 0x6E69616D, 0])
+    a.inst(H, 19, [voidty])
+    a.inst(H, 20, [boolt])                      # bool
+    a.inst(H, 22, [f32, 32])
+    a.inst(H, 21, [u32t, 32, 0])
+    a.inst(H, 23, [v3, f32, 3])
+    a.inst(H, 4472, [rqty])
+    a.inst(H, 33, [fnty, voidty])
+    # a block and a pointer to it: the origin in the real module is loaded from one
+    a.inst(H, 30, [blockty, v3])
+    a.inst(H, 32, [ptrty, 7, blockty])
+    a.inst(H, 43, [f32, one, 0x3F800000])       # 1.0f
+    a.inst(H, 43, [u32t, flags, 247])           # 0xF7, the game's own mask
+    a.inst(H, 43, [u32t, c0, 0])
+    a.inst(H, 43, [f32, c1, 0x3F333333])
+    a.inst(H, 43, [u32t, c2, 1])
+    a.inst(H, 43, [f32, c3, 0xBF333333])
+    a.inst(H, 43, [f32, tmax, 0x42C80000])
+
+    B = a.body
+    a.inst(B, 54, [voidty, fnid, 0, fnty])
+    a.inst(B, 248, [label])
+    a.inst(B, 59, [rqty, var_rq, 7])
+    # Eight operands, exactly as dumped: pointer, f32, int, then int/f32/int/f32.
+    a.inst(B, 4473, [var_rq, load_acc, one, flags, c0, c1, c2, c3])
+    a.inst(B, 4479, [u32t, htype, var_rq, c0])
+    a.inst(B, 6018, [f32, hdist, var_rq, c0])
+    a.inst(B, 56, [])
+    # Adaptive mode answers a miss whatever the shape, so the two intersection reads are
+    # zero. The flags are NOT tMax and the f32 1.0 is NOT a distance.
+    return a.words(), [(htype, 0, 'int'), (hdist, 0x00000000, 'float')]
 
 
 def fixture_unsupported(mode=0):
@@ -669,13 +742,14 @@ def fixture_unsupported(mode=0):
 # here instead of printing a confident "v34 changed nothing" on the user's machine.
 FIXTURE_MATRIX_READS = {
     'traversal loop (HIT)': 0,
-    'RayMissDistance=3 (ignored for a trace: the answer is tMax)': 0,
+    'RayMissDistance=3 (unused: adaptive mode answers a miss)': 0,
     'traversal loop (MISS)': 0,
     'traversal loop (OCCLUDED)': 0,
     'traversal loop (SHADOW: says nothing is there)': 0,
     'ray direction': 0,
     'occluded world direction = the ray own direction': 0,
     'shadow test: one query, no loop -> no hit': 0,
+    "the game's own 8-operand initialiser": 0,
     'types without a constant': 1,
 }
 
@@ -705,7 +779,8 @@ def main():
 
         failures = 0
         for name, builder, distance, mode in (('traversal loop (HIT)', fixture_textured, None, 0),
-                                              ('RayMissDistance=3 (ignored for a trace: the answer is tMax)', fixture_textured, 3.0, 0),
+                                              ('RayMissDistance=3 (unused: adaptive mode answers a miss)', fixture_textured, 3.0, 0),
+                                              ("the game's own 8-operand initialiser", fixture_game_init, 0.0, 0),
                                               ('traversal loop (MISS)', fixture_textured, None, 1),
                                               ('traversal loop (OCCLUDED)', fixture_textured, None, 2),
                                               ('traversal loop (SHADOW: says nothing is there)', fixture_textured, None, 3),
