@@ -319,6 +319,21 @@ try {
         else { Write-Host 'python not found - skipping tools\check_namespace_scope.py' -ForegroundColor DarkYellow }
     }
 
+    # 2b. The two hand-written SPIR-V modules behind BlankShader. A bad word in one of
+    #     those hex lists compiles cleanly in C++ and then fails in the driver at shader
+    #     creation, where it looks like "the marked shader made no difference". Checked
+    #     offline instead, before every build.
+    $blankCheck = Join-Path $PSScriptRoot 'tools\check_blank_modules.py'
+    if (Test-Path $blankCheck) {
+        $py2 = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $py2) { $py2 = Get-Command py -ErrorAction SilentlyContinue }
+        if ($py2) {
+            & $py2.Source $blankCheck
+            if ($LASTEXITCODE -ne 0) { throw "BlankShader module check failed (see the lines above): kBlankFragmentModule / kDiscardFragmentModule are not valid SPIR-V." }
+        }
+        else { Write-Host 'python not found - skipping tools\check_blank_modules.py' -ForegroundColor DarkYellow }
+    }
+
     # 3. Компиляция и линковка DLL (включая .obj и .res файлы)
     & $cl.Source /nologo /std:c++17 /utf-8 /EHsc /O2 /MT /LD /Zi "/I$includeDir" `
         dllmain.cpp $asmObj $resObj /link /DEBUG "/DEF:$defPath" /MACHINE:X64 "/OUT:$outDll"

@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v30";
+    constexpr const char* kProxyVersion = "v31";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "the surface the rewrite invents for a ray now has one consistent shape: the normal it reports and the barycentrics it reports describe the same point of the same triangle, so the sky and the sun shade it instead of leaving a black patch where a shadow ray was traced";
+    constexpr const char* kProxyBuildNotes = "BlankShader=N: the named fragment modules (or every ray-query fragment module with BlankShader=rt) are replaced by a shader that paints opaque pink, so a surface that turns pink names the module that paints it - the black zones can now be traced to a shader instead of being guessed at";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -958,6 +958,38 @@ namespace {
         0x00000003u, 0x00000002u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
         0x00000003u, 0x000200F8u, 0x00000005u, 0x000100FDu, 0x00010038u
     };
+    // BlankShader support: a fragment shader that writes one flat colour and nothing
+    // else. Its purpose is identification, not rendering - when a whole surface turns
+    // pink, the module that paints it has been found by name (the hash is printed when
+    // the module is created). Opaque pink, no blend flags relied upon, no inputs, so it
+    // is valid in any render pass and cannot be optimized away into nothing.
+    static const uint32_t kBlankFragmentModule[] = {
+        0x07230203u, 0x00010000u, 0x0008000Bu, 0x00000012u, 0x00000000u, 0x00020011u,
+        0x00000001u, 0x0003000Eu, 0x00000000u, 0x00000001u, 0x0006000Fu, 0x00000004u,
+        0x00000004u, 0x6E69616Du, 0x00000000u, 0x00000009u, 0x00030010u, 0x00000004u,
+        0x00000007u, 0x00040047u, 0x00000009u, 0x0000001Eu, 0x00000000u, 0x00020013u,
+        0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+        0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u,
+        0x00000008u, 0x00000003u, 0x00000007u, 0x0004003Bu, 0x00000008u, 0x00000009u,
+        0x00000003u, 0x0004002Bu, 0x00000006u, 0x0000000Au, 0x3F000000u, 0x0004002Bu,
+        0x00000006u, 0x0000000Bu, 0x3F800000u, 0x0004002Bu, 0x00000006u, 0x0000000Cu,
+        0x00000000u, 0x00070050u, 0x00000007u, 0x0000000Du, 0x0000000Bu, 0x0000000Au,
+        0x0000000Bu, 0x0000000Bu, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+        0x00000003u, 0x000200F8u, 0x00000005u, 0x0003003Eu, 0x00000009u, 0x0000000Du,
+        0x000100FDu, 0x00010038u
+    };
+    // A fragment module whose main() contains a single OpKill: the surface keeps whatever
+    // was behind it. Used as the opposite half of the same experiment - "make this shader
+    // invisible" instead of "make it pink".
+    static const uint32_t kDiscardFragmentModule[] = {
+        0x07230203u, 0x00010000u, 0x0008000Bu, 0x00000008u, 0x00000000u, 0x00020011u,
+        0x00000001u, 0x0003000Eu, 0x00000000u, 0x00000001u, 0x0005000Fu, 0x00000004u,
+        0x00000004u, 0x6E69616Du, 0x00000000u, 0x00030010u, 0x00000004u, 0x00000007u,
+        0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00050036u,
+        0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200F8u, 0x00000005u,
+        0x000100FCu, 0x00010038u
+    };
+
     inline bool IsNeutralModule(const void* code, size_t bytes) noexcept {
         if (!code) return false;
         return (bytes == sizeof(kNeutralVertexModule) &&
@@ -2165,6 +2197,21 @@ namespace {
         uint32_t denyAnyCaps[16] = {};     int nDenyAnyCaps = 0;      // deny ANY shader that uses any of these capabilities
         uint32_t denyComputeAll[16] = {};  int nDenyComputeAll = 0;   // deny COMPUTE shaders that use ALL of these capabilities together
         uint64_t dumpActiveComputeHashes[16] = {}; int nDumpActiveComputeHashes = 0; // exact original hashes to dump on first real dispatch
+        // BlankShader: replace the named modules with a shader that paints one flat
+        // colour. Purely an identification tool - a surface that turns pink names the
+        // module that paints it, without needing to guess from 337 fragment modules.
+        //   BlankShader=1234ABCD...        -> paint those modules pink
+        //   BlankShader=1234ABCD...!kill   -> drop them instead (the surface disappears)
+        // 0 = off. Original hashes, exactly as the log prints them.
+        uint64_t blankHashes[16] = {}; int nBlankHashes = 0;
+        bool blankKills = false;
+        // BlankShader=rt (or rt!kill) marks EVERY fragment module that carries the
+        // RayQueryKHR capability - i.e. exactly the set whose rays the rewrite answers.
+        // One run then answers the question no amount of guessing has answered so far:
+        // is the black zone painted by a ray-query shader at all? The hashes of the
+        // marked modules are printed, so the next run can narrow down with explicit
+        // hashes instead of the whole set.
+        bool blankRtMode = false;
     };
     SpvConfig g_spvCfg;
     volatile LONG g_spvCfgLoaded = 0;
@@ -2173,6 +2220,12 @@ namespace {
     int SerializeCompileMode() { return g_spvCfg.serializeCompile; }
     bool PipelineCacheWanted() { return g_spvCfg.pipelineCacheMode > 0; }
     bool PipelineCacheWantFile() { return g_spvCfg.pipelineCacheMode > 1; }
+
+    bool IsBlankShaderHash(uint64_t hash) {
+        for (int i = 0; i < g_spvCfg.nBlankHashes; ++i)
+            if (g_spvCfg.blankHashes[i] == hash) return true;
+        return false;
+    }
 
     bool IsActiveComputeDumpHash(uint64_t hash) {
         for (int i = 0; i < g_spvCfg.nDumpActiveComputeHashes; ++i)
@@ -2449,6 +2502,40 @@ namespace {
                 g_spvCfg.dumpActiveComputeHashes[g_spvCfg.nDumpActiveComputeHashes++] = static_cast<uint64_t>(value);
                 p = e;
             }
+        }
+        // BlankShader is parsed here, next to the other hash lists, and reports itself in
+        // the log: a diagnostic switch that silently does nothing is worse than none.
+        {
+            wchar_t blankBuf[512]{};
+            GetPrivateProfileStringW(L"spirv", L"BlankShader", L"", blankBuf, _countof(blankBuf), path);
+            g_spvCfg.nBlankHashes = 0;
+            g_spvCfg.blankKills = false;
+            g_spvCfg.blankRtMode = false;
+            wchar_t* p = blankBuf;
+            if (_wcsnicmp(p, L"rt", 2) == 0) {
+                g_spvCfg.blankRtMode = true;
+                p += 2;
+                if (*p == L'!') { ++p; if (_wcsnicmp(p, L"kill", 4) == 0) { g_spvCfg.blankKills = true; p += 4; } }
+                LogLine("SPIRV: BlankShader=rt - every FRAGMENT module that uses ray query will be replaced by %s",
+                    g_spvCfg.blankKills ? "a discarding shader (the surface disappears)" : "OPAQUE PINK");
+            }
+            while (*p && g_spvCfg.nBlankHashes < 16) {
+                while (*p == L' ' || *p == L'\t' || *p == L',' || *p == L';' || *p == L'|') ++p;
+                if (!*p) break;
+                wchar_t* e = nullptr;
+                const unsigned long long value = wcstoull(p, &e, 16);
+                if (e == p) { while (*p && *p != L',' && *p != L';') ++p; continue; }
+                g_spvCfg.blankHashes[g_spvCfg.nBlankHashes++] = static_cast<uint64_t>(value);
+                p = e;
+                // "!kill" right after a hash means "drop this one" rather than "paint it".
+                if (*p == L'!') {
+                    ++p;
+                    if (_wcsnicmp(p, L"kill", 4) == 0) { g_spvCfg.blankKills = true; p += 4; }
+                }
+            }
+            if (g_spvCfg.nBlankHashes && !g_spvCfg.blankRtMode)
+                LogLine("SPIRV: BlankShader=%d hash(es) - those modules are replaced by %s; every other module is untouched. 0 = off.",
+                    g_spvCfg.nBlankHashes, g_spvCfg.blankKills ? "a shader that discards the fragment (the surface disappears)" : "a shader that paints OPAQUE PINK");
         }
         rdList(L"DenyComputeCaps", g_spvCfg.denyComputeCaps, g_spvCfg.nDenyComputeCaps);
         rdList(L"DenyAnyCaps", g_spvCfg.denyAnyCaps, g_spvCfg.nDenyAnyCaps);
@@ -7919,6 +8006,28 @@ if (si.rewritten) return std::string();
     }
 
 
+    // BlankShader helper: hand the driver the pink (or the discarding) fragment module.
+    // Same crash-safe call path as the neutral module above, for the same reason - this
+    // runs at shader-creation time and a fault here takes the game down.
+    inline bool CreateMarkedFragmentModule(VkDevice device, VkShaderModule& out, bool kill) noexcept {
+        out = VK_NULL_HANDLE;
+        auto real = RealExport<PFN_vkCreateShaderModule>("vkCreateShaderModule");
+        if (!real || !device) return false;
+        const uint32_t* code = kill ? kDiscardFragmentModule : kBlankFragmentModule;
+        const size_t bytes = kill ? sizeof(kDiscardFragmentModule) : sizeof(kBlankFragmentModule);
+        VkShaderModuleCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = bytes;
+        ci.pCode = code;
+        VkShaderModule m = VK_NULL_HANDLE;
+        bool ok = true;
+        if (g_spvCfg.catchDriverCrash) ok = SehRun([&]() { real(device, &ci, nullptr, &m); });
+        else real(device, &ci, nullptr, &m);
+        if (!ok || m == VK_NULL_HANDLE) return false;
+        out = m;
+        return true;
+    }
+
     SRWLOCK* GetPipelineCacheLock(VkPipelineCache cache) {
         if (cache == VK_NULL_HANDLE) return nullptr;
         const uint64_t key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cache));
@@ -8715,6 +8824,63 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
         if (mn == 1 || mn % 500 == 0)
             LogLine("SPIRV: %ld shader module(s) handed to the proxy so far", mn);
     }
+    // ---- BlankShader: identification by colour ---------------------------------
+    // This runs before capability analysis on purpose. A marked module must be marked
+    // whatever the rest of the pipeline would have done with it (rewrite, replacement,
+    // denial), otherwise the experiment can be defeated by an unrelated decision and the
+    // answer "the surface is still black" would be misread as "this shader is innocent".
+    // A vertex or compute module cannot paint a colour; marking one is reported and
+    // ignored rather than turned into an invalid pipeline.
+    if (g_spvCfg.nBlankHashes || g_spvCfg.blankRtMode) {
+        // si.model is not known yet, so read the execution model straight out of the
+        // module: OpEntryPoint's first operand. It is a header-scope instruction. The same
+        // walk answers the rt rule: OpCapability RayQueryKHR means the module's rays are
+        // the ones the rewrite is answering.
+        uint32_t model = 0xFFFFFFFFu;
+        bool usesRayQuery = false;
+        for (size_t j = 5; j + 1 < nWords;) {
+            const uint32_t wc = originalCode[j] >> 16, op = originalCode[j] & 0xFFFFu;
+            if (wc == 0 || j + wc > nWords) break;
+            if (op == 15 /*OpEntryPoint*/ && wc >= 2 && model == 0xFFFFFFFFu) model = originalCode[j + 1];
+            else if (op == 17 /*OpCapability*/ && wc >= 2 && originalCode[j + 1] == 4472 /*RayQueryKHR*/) usesRayQuery = true;
+            j += wc;
+        }
+        const bool marked = (g_spvCfg.blankRtMode && usesRayQuery) || IsBlankShaderHash(originalHash);
+        if (marked) {
+            static volatile LONG blankN = 0;
+            const LONG bn = InterlockedIncrement(&blankN);
+            if (model != 4 /*Fragment*/) {
+                if (bn <= 20)
+                    LogLine("SPIRV: BlankShader matched hash=%016llX but it is model=%u, not a fragment shader - a flat colour cannot be "
+                        "painted from this stage, so the module is passed through unchanged",
+                        (unsigned long long)originalHash, model);
+            } else {
+                VkShaderModule markedModule = VK_NULL_HANDLE;
+                if (CreateMarkedFragmentModule(device, markedModule, g_spvCfg.blankKills)) {
+                    if (bn <= 400)
+                        LogLine("SPIRV: BlankShader: hash=%016llX (rays=%u) -> %s (#%ld marked so far). Whatever this shader painted is now %s.",
+                            (unsigned long long)originalHash, usesRayQuery ? 1u : 0u,
+                            g_spvCfg.blankKills ? "discarding fragment shader" : "PINK fragment shader", (long)bn,
+                            g_spvCfg.blankKills ? "gone (you see whatever is behind it)" : "flat pink");
+                    *pShaderModule = markedModule;
+                    // Record it like any other module so pipeline tracing and the summary keep
+                    // working: the marked module is what the driver received.
+                    SpvInfo markedInfo;
+                    markedInfo.model = model;
+                    markedInfo.originalHash = originalHash;
+                    markedInfo.effectiveHash = Fnv1a64(g_spvCfg.blankKills ? kDiscardFragmentModule : kBlankFragmentModule,
+                        (g_spvCfg.blankKills ? sizeof(kDiscardFragmentModule) : sizeof(kBlankFragmentModule)));
+                    markedInfo.caps = g_spvCfg.blankKills ? "BlankShader(kill)" : "BlankShader(pink)";
+                    PutSpvInfo(markedModule, markedInfo);
+                    return VK_SUCCESS;
+                }
+                if (bn <= 20)
+                    LogLine("SPIRV: BlankShader: hash=%016llX matched but the driver refused the marking module - module passed through unchanged",
+                        (unsigned long long)originalHash);
+            }
+        }
+    }
+
     const uint32_t* code = originalCode;
     size_t nWords = originalBytes / sizeof(uint32_t);
     std::vector<uint32_t> replacement;
