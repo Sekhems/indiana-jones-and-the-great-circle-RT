@@ -6231,6 +6231,15 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         bool deviceAlive = true;     // cleared when the game destroys the VkDevice
         unsigned batches = 0;        // pipeline batches compiled with it
         unsigned long long lastSave = 0;
+        // Vulkan requires external synchronization of a VkPipelineCache. Compilations take
+        // this SHARED (they may run in parallel), while reading the cache data or trimming
+        // it takes it EXCLUSIVE. Without it a save could read the cache while another
+        // thread compiles into it - which is exactly the race the spec forbids.
+        //
+        // It is a shared_ptr so a thread that already holds the lock keeps it valid even if
+        // the device is destroyed and this map entry is erased in the meantime: a plain
+        // member would be freed under it. Value-initialisation is SRWLOCK_INIT (all zero).
+        std::shared_ptr<SRWLOCK> cacheLock = std::make_shared<SRWLOCK>();
     };
     SRWLOCK g_diskCacheLock = SRWLOCK_INIT;
     std::map<VkDevice, DiskCacheSlot> g_diskCaches;
@@ -6391,11 +6400,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
     void ForgetDeviceForCache(VkDevice device);
     bool AnyDiskCachePending();
     void LogDiskCacheState();
-    // True when this exact handle is the proxy's own cache. Such a cache is safe to share
-    // between threads: the driver serializes access to a VkPipelineCache itself. The
-    // per-cache lock below exists for caches OWNED BY THE GAME, where taking it also
-    // protects the game from two threads compiling into the same game cache.
-    bool IsProxyOwnedCache(VkPipelineCache cache);
+    // Returns the lock that protects the proxy's own cache for this handle, or null when
+    // the handle is not the proxy's. Compilations take it shared, save/trim take it
+    // exclusive, so parallel compiling stays possible without breaking the Vulkan rule
+    // that a VkPipelineCache is externally synchronized.
+    std::shared_ptr<SRWLOCK> ProxyCacheLock(VkPipelineCache cache);
 
     // ---- adaptive serialization --------------------------------------------
     // SerializeCompile=1 puts one global lock around every driver shader/pipeline
@@ -6472,7 +6481,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         uint32_t vendor = 0, dev = 0;
         DiskCacheIdentity(vendor, dev);
         const char* seedDesc = "none (first run on this GPU)";
-        if (PipelineCacheWantFile && ReadWholeFile(path, blob)) {
+        if (PipelineCacheWantFile() && ReadWholeFile(path, blob)) {
             const size_t kHeader = 24;   // magic, format, vendor, device, size, crc
             if (blob.size() <= kHeader) { blob.clear(); seedDesc = "file is too small - ignored"; }
             else {
@@ -6543,9 +6552,23 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         (void)count;
     }
 
+    // Holds the cache for the READ side: exclusive against compilations, which take the
+    // same lock shared. Releases on destruction, so an early return cannot leak it.
+    struct CacheExclusiveHold {
+        std::shared_ptr<SRWLOCK> lock;
+        bool held = false;
+        explicit CacheExclusiveHold(std::shared_ptr<SRWLOCK> l) : lock(std::move(l)) {
+            if (lock) { AcquireSRWLockExclusive(lock.get()); held = true; }
+        }
+        ~CacheExclusiveHold() { if (held) ReleaseSRWLockExclusive(lock.get()); }
+        CacheExclusiveHold(const CacheExclusiveHold&) = delete;
+        CacheExclusiveHold& operator=(const CacheExclusiveHold&) = delete;
+    };
+
     bool SerializeDiskCache(VkDevice device, std::vector<unsigned char>& out) {
         out.clear();
         VkPipelineCache cache = VK_NULL_HANDLE;
+        std::shared_ptr<SRWLOCK> cacheLock;
         {
             AcquireSRWLockExclusive(&g_diskCacheLock);
             auto it = g_diskCaches.find(device);
@@ -6554,8 +6577,12 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                 return false;
             }
             cache = it->second.cache;
+            cacheLock = it->second.cacheLock;
             ReleaseSRWLockExclusive(&g_diskCacheLock);
         }
+        // Reading the cache data is a cache operation like any other: it must not overlap a
+        // compilation into the same cache.
+        CacheExclusiveHold hold(cacheLock);
         auto getData = RealExport<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
         if (!getData || !cache) return false;
         size_t size = 0;
@@ -6610,14 +6637,14 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         for (VkDevice d : devices) SaveDiskCacheFor(d, why);
     }
 
-    bool IsProxyOwnedCache(VkPipelineCache cache) {
-        if (cache == VK_NULL_HANDLE) return false;
-        bool mine = false;
+    std::shared_ptr<SRWLOCK> ProxyCacheLock(VkPipelineCache cache) {
+        if (cache == VK_NULL_HANDLE) return nullptr;
+        std::shared_ptr<SRWLOCK> found;
         AcquireSRWLockExclusive(&g_diskCacheLock);
-        for (const auto& kv : g_diskCaches)
-            if (kv.second.cache == cache) { mine = true; break; }
+        for (auto& kv : g_diskCaches)
+            if (kv.second.cache == cache) { found = kv.second.cacheLock; break; }
         ReleaseSRWLockExclusive(&g_diskCacheLock);
-        return mine;
+        return found;
     }
 
     // True when at least one device was saved and then correctly forgotten. DllMain reads
@@ -6650,6 +6677,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
     void NotePipelineCacheTrim(VkDevice device) {
         if (!device || !PipelineCacheWanted()) return;
         VkPipelineCache cache = VK_NULL_HANDLE;
+        std::shared_ptr<SRWLOCK> cacheLock;
         bool due = false;
         {
             AcquireSRWLockExclusive(&g_diskCacheLock);
@@ -6660,11 +6688,13 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             }
             if (it->second.batches >= 5000 && it->second.batches % 5000 == 0) {
                 cache = it->second.cache;
+                cacheLock = it->second.cacheLock;
                 due = true;
             }
             ReleaseSRWLockExclusive(&g_diskCacheLock);
         }
         if (!due) return;
+        CacheExclusiveHold hold(cacheLock);
         static volatile LONG trimReported = 0;
         auto getMemory = RealExport<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
         // Declared locally instead of using PFN_vkTrimPipelineCacheEXT: that typedef only
@@ -7872,19 +7902,17 @@ if (si.rewritten) return std::string();
         SRWLOCK* lock = nullptr;
         bool takeLock = false;
         const char* kind = "pipeline";
+        std::shared_ptr<SRWLOCK> sharedLock;
         if (SerializeCompileActive()) {
             if (cache == VK_NULL_HANDLE) {
                 lock = &g_nullPipelineLock;
                 takeLock = true;
                 kind = "pipeline-null-cache";
-            } else if (IsProxyOwnedCache(cache)) {
-                // The game passed VK_NULL_HANDLE here and the proxy supplied this cache a
-                // moment ago. Before v28 every such call went through the one null-cache
-                // lock (6632 of 6636 pipeline calls in a real log), so 8 compiling threads
-                // were serialized by the proxy itself. The driver already serializes access
-                // to a single VkPipelineCache, so nothing is gained by queuing here.
-                lock = nullptr;
-                takeLock = false;
+            } else if ((sharedLock = ProxyCacheLock(cache)) != nullptr) {
+                // Serializing: treat the proxy's cache like any other cache here. This is
+                // the cautious path and it is what the old AMDVLK needed.
+                lock = sharedLock.get();
+                takeLock = true;
                 kind = "pipeline-proxy-cache";
             } else {
                 lock = GetPipelineCacheLock(cache);
@@ -7899,6 +7927,15 @@ if (si.rewritten) return std::string();
             }
         }
 
+        // Serialization released (SerializeCompile=2 and a stable driver) and this is the
+        // proxy's own cache: the game passed VK_NULL_HANDLE and never asked for this, so
+        // the proxy's own lock is taken SHARED. Compilations run in parallel - which is
+        // what the old null-cache lock prevented for 6632 of 6636 calls in a real log -
+        // while a save or a trim still excludes them.
+        if (!takeLock && cache != VK_NULL_HANDLE && !sharedLock &&
+            (sharedLock = ProxyCacheLock(cache)) != nullptr) {
+            kind = "pipeline-proxy-cache-parallel";
+        }
         const LONG callId = InterlockedIncrement(&g_pipelineCallSequence);
         const DWORD threadId = GetCurrentThreadId();
         const ULONGLONG startMs = GetTickCount64();
@@ -7920,7 +7957,15 @@ if (si.rewritten) return std::string();
                 resultOut ? (int)(*resultOut) : (int)VK_ERROR_UNKNOWN,
                 (unsigned long long)driverElapsedMs, (void*)cache, kind);
         };
+        // A thread that is serializing already holds the lock exclusively through
+        // DriverCallWithLock; everyone else takes it shared here. Dropping the shared
+        // handle here is also what keeps the destructor from releasing a lock that was
+        // never acquired: the exclusive holder releases it inside DriverCallWithLock.
+        if (takeLock) sharedLock.reset();
+        const bool takeShared = sharedLock != nullptr;
+        if (takeShared) AcquireSRWLockShared(sharedLock.get());
         const bool ok = DriverCallWithLock(tracedCall, lock, takeLock, kind);
+        if (takeShared) ReleaseSRWLockShared(sharedLock.get());
         NoteCompileOutcome(ok);
         const ULONGLONG elapsedMs = GetTickCount64() - startMs;
         LogLine("PIPELINE EXIT id=%ld api=%s thread=%lu driverOk=%u result=%d elapsed=%llu ms cache=%p lock=%s job=%s",
