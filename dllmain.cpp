@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v44";
+    constexpr const char* kProxyVersion = "v45";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "v44: a miss now reports the ray\x27s OWN tMax as its distance. v43 correctly stopped inventing an intersection, but answered T = 0, and T = 0 means \"a surface sits at the ray\x27s start\" - total occlusion - which is why shadowed ground, crates and people stayed pure black while sunlit surfaces were already right. The far end of the ray\x27s own range is what a real query reports when nothing is hit; when a module\x27s tMax cannot be named, the RAyMissDistance value is used instead of 0. Operands continue to be read by TYPE, and the last scalar float of the initialiser is taken as tMax";
+    constexpr const char* kProxyBuildNotes = "v45: the ray initialiser is now read at the STANDARD slots. Measured from this game\x27s own modules (93 fragment + 3 compute, all agreeing): w[2] AS, w[3] flags, w[4] cull mask, w[5] Origin vec3, w[6] TMin, w[7] Direction vec3, w[8] TMax. v43/v44 took the FIRST vec3 for the direction, which is the ORIGIN, so the ray was told it points from the surface towards wherever the surface is - a direction that varies per pixel instead of describing the view. That is the reported symptom exactly: in shade, looking straight ahead everything is black, while turning the camera makes the shade brighten. Direction and origin are forwarded as the single vec3 the module states, and the fixtures now use the real layout too - the old ones repeated the same wrong reading, which is why they passed";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -5241,7 +5241,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // reads it and long before the scan that fills it. The v43 first draft declared
         // these below the scan, so the scan wrote to a shadowed copy and every value stayed
         // zero - the same ordering slip as the earlier g_lightRqMatrices build failure.
-        std::vector<uint32_t> rayDirComp, rayOrgComp;
+        // The ray's origin and direction, as the SINGLE vec3 value ids the module stated
+        // at w[5] and w[7]. They used to be three separate component ids because the old
+        // reader expected the direction to be spelled out component by component; the real
+        // module passes one vec3, so forwarding it whole is both simpler and exact.
+        uint32_t rayOrgVecId = 0, rayDirVecId = 0;
         uint32_t rayTminId = 0, rayFlagsId = 0, rayTmaxId = 0;
         bool rayTminKnown = false, rayFlagsKnown = false, rayTmaxKnown = false;
         bool rayShapeUnderstood = false;
@@ -5314,97 +5318,59 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // inside the range the shader itself asked for, as far away as that ray reaches.
         // Reusing the module's constant keeps the reply consistent with its own guard
         // (T <= tMax) instead of contradicting it with a number picked here.
-        // ---- the initialiser, read by TYPE and never by position (v43) -------------
-        // Every earlier build assumed the standard seven-operand form
-        //   (query, origin, tMin, direction, tMax)
-        // and this game does not use it. The dump from the user's machine shows eight
-        // operands whose middle slots are not the things they look like:
-        //   [0] ray query
-        //   [1] OpLoad from a POINTER to a block   -> origin lives in that block
-        //   [2] OpLoad float  (the block holds 1.0) -> tMin
-        //   [3] OpConstant %int 247                 -> RAY FLAGS
-        //   [4] OpLoad int   (struct index 0)   \  the direction, mangled into an
-        //   [5] OpLoad float (struct index 2)    > int/float/int/float sequence. It is
-        //   [6] OpLoad int   (struct index 1)   /  NOT a float3 and cannot be read
-        //   [7] OpLoad float (struct index 3)  /   out as the ray's direction.
-        // v42 took w[9] as tMax, so a "traced hit" was placed at T = 247 - a flags mask
-        // reused as a distance - and tMin was taken from the direction's first component.
-        // Both were nonsense, and neither could be believed on screen.
+        // ---- the ray initialiser, read at the STANDARD slots ----------------------
+        // This block has now been wrong twice, in the same way both times: it trusted a
+        // story about the operand layout instead of reading the types out of a real
+        // module. The truth, measured from this game's own dump (93 fragment modules and
+        // all 3 compute ones agree):
         //
-        // So: a slot means something only if its TYPE says so. A scalar float32 at the
-        // tMin position is tMin; a vec3 of float32 is a direction; nothing else is used
-        // for anything. When the shape does not tell us, we say we do not know instead of
-        // picking a number that happens to be in the module.
-        // Declared HERE (above kindForOp) and filled below by the operand-by-type scan.
-        // The build that put them at the scan site failed exactly like the earlier
-        // g_lightRqMatrices one: a lambda capturing a variable declared a hundred lines
-        // later. tools/check_syntax_basics.py now checks globals only, so this class of
-        // mistake still reaches MSVC - hence the comment, and hence keeping the two
-        // together instead of scattering them.
-
+        //   OpRayQueryInitializeKHR  (wc = 9, eight operands)
+        //     w[2] AccelStruct   w[3] RayFlags   w[4] CullMask
+        //     w[5] Origin (vec3) w[6] TMin (f32)
+        //     w[7] Direction (vec3)  w[8] TMax (f32)
+        //
+        // v42 took w[9] as TMax, which does not exist, and v43 replaced that with "the
+        // first vec3 is the direction and the first float32 is tMin" - but the FIRST vec3
+        // is the ORIGIN and the first float32 is the CULL MASK. So the shader was told its
+        // ray pointed from the surface towards... wherever the surface is, i.e. a
+        // direction that varies per pixel instead of describing the view. That is exactly
+        // the reported symptom: in shade, looking straight ahead everything is black,
+        // while turning the camera makes the shade brighten - a shade term driven by a
+        // position, not by a direction.
+        //
+        // So the slots are now named by position AND checked by type: if the type at a
+        // slot contradicts the standard layout, that value is not used at all rather than
+        // silently substituted with something else.
+        // The type table is filled above (line ~5021) - BEFORE this scan, so an operand id
+        // can be resolved to its result type here. Filling it lower would leave every
+        // lookup empty and silently restore the per-pixel nonsense this block removes.
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
-            if (I.op != 4473 || I.wc < 3) continue;
-            // id => its TYPE => the type's shape. Never pass a value id to a type map.
-            auto typeOf = [&](uint32_t id) -> uint32_t {
+            if (I.op != 4473 || I.wc < 9) continue;   // the initialiser is the only source
+            auto typeOf2 = [&](uint32_t id) -> uint32_t {
                 auto v = tt.valType.find(id);
                 return v == tt.valType.end() ? 0u : v->second;
             };
-            auto isFloat3 = [&](uint32_t id) {
-                const uint32_t ty = typeOf(id);
-                auto v = tt.vecOf.find(ty);
-                return v != tt.vecOf.end() && tt.vecCount[ty] == 3 &&
+            auto isVec3f = [&](uint32_t id) {
+                const uint32_t ty2 = typeOf2(id);
+                auto v = tt.vecOf.find(ty2);
+                return v != tt.vecOf.end() && tt.vecCount[ty2] == 3 &&
                        tt.floatWidth.count(v->second) && tt.floatWidth[v->second] == 32;
             };
-            auto isF32 = [&](uint32_t id) {
-                const uint32_t ty = typeOf(id);
-                auto f = tt.floatWidth.find(ty);
+            auto isF32b = [&](uint32_t id) {
+                auto f = tt.floatWidth.find(typeOf2(id));
                 return f != tt.floatWidth.end() && f->second == 32;
             };
-            auto isI32 = [&](uint32_t id) {
-                const uint32_t ty = typeOf(id);
-                auto i2 = tt.intWidth.find(ty);
+            auto isI32b = [&](uint32_t id) {
+                auto i2 = tt.intWidth.find(typeOf2(id));
                 return i2 != tt.intWidth.end() && i2->second == 32;
             };
-            // ---- form A: the standard nine operands -------------------------------
-            //   query, origin(3), tMin, direction(3), tMax
-            // Three separate float32 scalar ids in a row is a direction too - it is the
-            // form the earlier code assumed, and it is what a plain SPIR-V writer emits.
-            if (I.wc == 10 && isF32(w[6]) && isF32(w[7]) && isF32(w[8])) {
-                rayDirComp = { w[6], w[7], w[8] };
-                if (isF32(w[5])) { rayTminId = w[5]; rayTminKnown = true; }
-                if (isF32(w[9])) { rayTmaxId = w[9]; rayTmaxKnown = true; }
-                rayShapeUnderstood = true;
-                break;
-            }
-            // ---- form B: pointer origin, direction not recoverable by position -----
-            // What this game actually emits (measured in its own dump):
-            //   [query] [OpLoad ptr->block] [OpLoad f32] [OpConstant int 247] then a
-            //   mangled int/float/int/float sequence. Reading that positionally - which is
-            //   what v42 did - put a FLAGS constant (247) where the distance belongs and the
-            //   direction's first component where tMin belongs. So here every slot means
-            //   something only if its TYPE says so, and a direction that cannot be named is
-            //   simply not forwarded.
-            // The LAST two scalar float32 operands are tMax and (before it) the remaining
-            // coordinate of the direction: tMax is the only float the shader states after
-            // the direction, so reading it from the end is safe on a layout we cannot name.
-            {
-                uint32_t lastF = 0, prevF = 0;
-                for (uint32_t k = 2; k < I.wc; ++k) {
-                    if (!isF32(w[k])) continue;
-                    prevF = lastF; lastF = w[k];
-                }
-                if (lastF) { rayTmaxId = lastF; rayTmaxKnown = true; }
-            }
-            for (uint32_t k = 2; k < I.wc; ++k) {
-                const uint32_t id = w[k];
-                if (!rayTminKnown && isF32(id) && id != rayTmaxId) { rayTminId = id; rayTminKnown = true; continue; }
-                if (!rayFlagsKnown && isI32(id)) { rayFlagsId = id; rayFlagsKnown = true; }
-            }
-            for (uint32_t k = 2; k + 2 < I.wc; ++k) {
-                if (isFloat3(w[k])) { rayDirComp = { w[k], w[k + 1], w[k + 2] }; break; }
-            }
-            rayShapeUnderstood = rayTminKnown;
+            if (isF32b(w[6])) { rayTminId = w[6]; rayTminKnown = true; }
+            if (isF32b(w[8])) { rayTmaxId = w[8]; rayTmaxKnown = true; }
+            if (isI32b(w[3])) { rayFlagsId = w[3]; rayFlagsKnown = true; }
+            rayOrgVecId = isVec3f(w[5]) ? w[5] : 0;
+            rayDirVecId = isVec3f(w[7]) ? w[7] : 0;
+            rayShapeUnderstood = rayTminKnown || rayDirVecId != 0;
             break;
         }
         for (const Inst& I : insts) {
@@ -5419,23 +5385,15 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             //   6027 object-space direction, 6029 world-space direction,
             //   6028 object-space origin,    6030 world-space origin.
             {
-                const std::vector<uint32_t>* comps = nullptr;
-                if (I.op == 6027 || I.op == 6029) comps = &rayDirComp;
-                else if (I.op == 6028 || I.op == 6030) comps = &rayOrgComp;
-                if (comps && comps->size() == 3) {
+                // 6027/6029 = direction, 6028/6030 = origin. Each is ONE vec3 in the module,
+                // so it is forwarded as one id: OpCopyObject of the module's own value.
+                const uint32_t srcVec = (I.op == 6027 || I.op == 6029) ? rayDirVecId
+                                     : (I.op == 6028 || I.op == 6030) ? rayOrgVecId : 0u;
+                if (srcVec) {
                     auto v = tt.vecOf.find(resultType);
                     if (v != tt.vecOf.end() && tt.vecCount[resultType] == 3 &&
                         tt.floatWidth.count(v->second) && tt.floatWidth[v->second] == 32) {
-                        const uint64_t key = (static_cast<uint64_t>(resultType) << 32) | 0x1000u;
-                        auto it = constCache.find(key);
-                        if (it != constCache.end()) { replValue[resultId] = it->second; continue; }
-                        const uint32_t cv = bound++;
-                        constEmit.push_back((6u << 16) | 44u);      // OpConstantComposite %v3f
-                        constEmit.push_back(resultType); constEmit.push_back(cv);
-                        constEmit.push_back((*comps)[0]); constEmit.push_back((*comps)[1]);
-                        constEmit.push_back((*comps)[2]);
-                        constCache[key] = cv;
-                        replValue[resultId] = cv;
+                        replValue[resultId] = srcVec;
                         continue;
                     }
                 }

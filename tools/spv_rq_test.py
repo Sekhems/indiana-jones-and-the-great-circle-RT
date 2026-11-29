@@ -433,9 +433,14 @@ def fixture_textured(mode=0):
     a.inst(B, 248, [label])
     a.inst(B, 59, [rqty, var_rq, 7])                        # OpVariable Function rayquery
     a.inst(B, 59, [f32ptr, var_val, 7])
-    # origin (0,0,0), tMin 0.5f, direction (0,0,0), tMax 0 - the SHADOW fixture reads the
-    # distance and tMin, and needs a tMin the test can recognise in the output.
-    a.inst(B, 4473, [var_rq, zero_f, zero_u, zero_f, half_f, zero_f, zero_f, half_f, tmax_f])
+    # THE STANDARD LAYOUT, taken from the game's own dump:
+    #   (query, AS, RayFlags, CullMask, Origin vec3, TMin f32, Direction vec3, TMax f32)
+    # The old fixtures spelled the direction out as three scalars, which no real module
+    # does - and that is why a reader that mistook the ORIGIN for the direction passed
+    # every test while producing a per-pixel direction on screen.
+    origin_v3 = a.id()
+    a.inst(H, 44, [v3, origin_v3, zero_f, zero_f, zero_f])
+    a.inst(B, 4473, [var_rq, zero_u, one_u, one_u, origin_v3, half_f, origin_v3, tmax_f])
     a.inst(B, 247, [loop])                                  # OpBranch loop
     a.inst(B, 248, [cont])
     a.inst(B, 4477, [boolt, proceed, var_rq])               # OpRayQueryProceedKHR
@@ -566,8 +571,11 @@ def fixture_ray_direction(mode=0):
     a.inst(B, 54, [voidty, fnid, 0, fnty])
     a.inst(B, 248, [label])
     a.inst(B, 59, [rqty, var_rq, 7])
-    # origin (0,0,0) tMin 0 direction (d0,d1,d2) tMax 1000
-    a.inst(B, 4473, [var_rq, zero, zero, zero, zero, d0, d1, d2, tmax])
+    # THE STANDARD LAYOUT: (query, AS, flags, cullmask, Origin, TMin, Direction, TMax).
+    # The direction is a single vec3 here, exactly as the game passes it.
+    dirv = a.id()
+    a.inst(H, 44, [v3, dirv, d0, d1, d2])
+    a.inst(B, 4473, [var_rq, zero, zero, zero, zero, zero, dirv, tmax])
     a.inst(B, 6029, [v3, out_dir, var_rq])     # OpRayQueryGetWorldRayDirectionKHR
     a.inst(B, 253, [])
     a.inst(B, 56, [])
@@ -591,7 +599,7 @@ def fixture_shadow(mode=0):
     module's shape rather than by a mode number.
     """
     a = Asm()
-    f32, u32t, boolt = a.id(), a.id(), a.id()
+    f32, v3, u32t, boolt = a.id(), a.id(), a.id(), a.id()
     voidty, fnty, rqty = a.id(), a.id(), a.id()
     fnid, label, var_rq = a.id(), a.id(), a.id()
     zero, one, tmax = a.id(), a.id(), a.id()
@@ -605,6 +613,7 @@ def fixture_shadow(mode=0):
     a.inst(H, 20, [boolt])
     a.inst(H, 22, [f32, 32])
     a.inst(H, 21, [u32t, 32, 0])
+    a.inst(H, 23, [v3, f32, 3])
     a.inst(H, 4472, [rqty])
     a.inst(H, 33, [fnty, voidty])
     a.inst(H, 43, [f32, zero, 0])
@@ -615,7 +624,11 @@ def fixture_shadow(mode=0):
     a.inst(B, 54, [voidty, fnid, 0, fnty])
     a.inst(B, 248, [label])
     a.inst(B, 59, [rqty, var_rq, 7])
-    a.inst(B, 4473, [var_rq, zero, zero, zero, zero, zero, zero, zero, tmax])
+    originv = a.id()
+    a.inst(H, 44, [v3, originv, zero, zero, zero])
+    dirv2 = a.id()
+    a.inst(H, 44, [v3, dirv2, zero, zero, zero])
+    a.inst(B, 4473, [var_rq, zero, one, one, originv, zero, dirv2, tmax])
     # No OpRayQueryProceedKHR anywhere: a single yes/no test.
     a.inst(B, 4479, [u32t, shadowed[0], var_rq, zero])
     a.inst(B, 6018, [f32, shadowed[1], var_rq, zero])
@@ -653,6 +666,7 @@ def fixture_game_init(mode=0):
     one = a.id()          # the f32 1.0: this is tMin in the real module
     flags = a.id()        # the int 247: this is the FLAGS
     c0, c1, c2 = a.id(), a.id(), a.id()
+    zerof = a.id(), a.id(), a.id()
     tmax = a.id()
     htype, hdist = a.id(), a.id()
 
@@ -673,6 +687,8 @@ def fixture_game_init(mode=0):
     a.inst(H, 43, [f32, one, 0x3F800000])       # 1.0f
     a.inst(H, 43, [u32t, flags, 247])           # 0xF7, the game's own mask
     a.inst(H, 43, [u32t, c0, 0])
+    for zz in zerof:
+        a.inst(H, 43, [f32, zz, 0])
     a.inst(H, 43, [f32, c1, 0x3F333333])
     a.inst(H, 43, [u32t, c2, 1])
     a.inst(H, 43, [f32, tmax, 0x42C80000])      # the 8th operand: a float, and it is tMax
@@ -682,7 +698,11 @@ def fixture_game_init(mode=0):
     a.inst(B, 248, [label])
     a.inst(B, 59, [rqty, var_rq, 7])
     # Eight operands, exactly as dumped: pointer, f32, int, then int/f32/int/f32.
-    a.inst(B, 4473, [var_rq, load_acc, one, flags, c0, c1, c2, tmax])
+    originv = a.id()
+    a.inst(H, 44, [v3, originv, zerof[0], zerof[1], zerof[2]])
+    dirv3 = a.id()
+    a.inst(H, 44, [v3, dirv3, zerof[0], zerof[1], zerof[2]])
+    a.inst(B, 4473, [var_rq, zerof[0], flags, c0, originv, one, dirv3, tmax])
     a.inst(B, 4479, [u32t, htype, var_rq, c0])
     a.inst(B, 6018, [f32, hdist, var_rq, c0])
     a.inst(B, 56, [])
