@@ -122,6 +122,30 @@ $localExports = @(
     'vkCmdResolveImage2',
     'vkCmdBindVertexBuffers2'
 )
+# SECOND SAFETY NET (v28). The list above is maintained by hand next to the Vulkan
+# export list, and a name can be added to one and forgotten in the other. The last time
+# that happened the build died with LNK2005 "already defined in dllmain.obj", because the
+# proxy had a C++ wrapper AND a generated MASM thunk for the same function.
+#
+# dllmain.cpp defines every function it wraps as `extern "C" VKAPI_ATTR`, so its own
+# object file says so. Anything the compiler emits there must not be emitted as a thunk,
+# whether or not the hand-written list above was updated. The build now reads its answer
+# from dllmain.cpp instead of trusting the list alone.
+$sourceText = Get-Content (Join-Path $PSScriptRoot 'dllmain.cpp') -Raw
+$definedInSource = [System.Collections.Generic.HashSet[string]]::new()
+foreach ($m in [regex]::Matches($sourceText, 'extern\s+"C"\s+VKAPI_ATTR[^;{]*?\b(vk[A-Za-z0-9_]+)\s*\(')) {
+    [void]$definedInSource.Add($m.Groups[1].Value)
+}
+# Only names the export list actually exports matter: a KHR alias that dllmain.cpp wraps
+# for GIPA/GDPA but that is not an export of vulkan-1.dll needs no thunk either way.
+$sourceOnlyWrappers = @($definedInSource | Where-Object {
+    ($localExports -notcontains $_) -and ($exports -contains $_)
+})
+if ($sourceOnlyWrappers.Count -gt 0) {
+    Write-Host ("note: wrappers found in dllmain.cpp and adopted from there: " + ($sourceOnlyWrappers -join ', '))
+    $localExports = @($localExports + $sourceOnlyWrappers)
+}
+
 $excludedExports = @('vkGetInstanceProcAddr', 'vkGetDeviceProcAddr') + $localExports
 $exports = @($exports | Where-Object { $excludedExports -notcontains $_ })
 
