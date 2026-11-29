@@ -136,18 +136,23 @@ vkGetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* pFeat
 // Configuration + helpers
 // ---------------------------------------------------------------------------
 namespace {
+    // Type index of the first failed vkAllocateMemory, so the out-of-memory report can
+    // name the heap it belongs to. Lives in the OUTER anonymous namespace on purpose:
+    // the allocation code is at that depth, and a global in a nested one is a different
+    // object (MSVC C2065) - the same trap that broke the v24 build.
+    uint32_t g_vramFailType = 0xFFFFFFFFu;
     // -----------------------------------------------------------------------
     // Build identity. A log is only useful if it says which build produced it:
     // before this, every build wrote "v16 RT-TIERS", so a crash report could not
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v26";
+    constexpr const char* kProxyVersion = "v27";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "RayMissMode chooses hit or miss: a hit makes the shader look up a material that is not there (dark, fades with distance), a miss sends it down the sky/ambient path | test: tools/spv_rq_test.py";
+    constexpr const char* kProxyBuildNotes = "out-of-memory reports name the heap, the failing request size and the proxy call in flight, so a 6 GB card can tell 'no room left' from 'one resource too big'";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2173,7 +2178,8 @@ namespace {
         return h;
     }
     std::unordered_map<uint64_t, std::wstring>* g_replMap = nullptr;
-    // vkAllocateMemory failures: one counter so the first failure can print the reason once.
+    // vkAllocateMemory failures: one counter so the first failure can print the reason
+    // once, plus the type index of the first failure so the heap report can name it.
     volatile LONG g_vkAllocFail = 0;
     volatile LONG g_spvModulesSeen = 0;   // every vkCreateShaderModule the game performs
 
@@ -8879,6 +8885,42 @@ vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsIn
         pMemReq->memoryRequirements.memoryTypeBits);
 }
 
+// VRAM report for the out-of-memory path.
+//
+// "Out of device memory" is only actionable when it says WHICH heap ran out and how
+// big the request was. On a 6 GB card the difference between "the game simply has no
+// room left" and "one texture / render target is too big" decides what the user can do
+// about it, and the plain FAILED line cannot tell those apart.
+//
+// The allocation is NEVER retried: a driver that returned VK_ERROR_OUT_OF_DEVICE_MEMORY
+// will return it again, and hiding the failure from the game would turn something
+// visible into a crash later. This only reports.
+inline void LogVramState(const char* why) {
+    VkPhysicalDevice pd = g_lastRtPhysicalDevice;
+    if (!pd) { LogLine("MEMORY: (%s) no physical device recorded yet", why); return; }
+    auto realProps = RealExport<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties");
+    if (!realProps) { LogLine("MEMORY: (%s) cannot query heap sizes", why); return; }
+    VkPhysicalDeviceMemoryProperties mp{};
+    realProps(pd, &mp);
+    for (uint32_t h = 0; h < mp.memoryHeapCount && h < 8; ++h) {
+        const bool local = (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        LogLine("MEMORY: (%s) heap %u: %s, %.0f MB", why, h, local ? "DEVICE_LOCAL" : "host",
+            static_cast<double>(mp.memoryHeaps[h].size) / (1024.0 * 1024.0));
+    }
+    // A failure on a DEVICE_LOCAL type is VRAM; on a host-visible type it is RAM, and
+    // the fix for those two is completely different.
+    if (g_vramFailType < VK_MAX_MEMORY_TYPES && g_vramFailType < mp.memoryTypeCount) {
+        const VkMemoryType& mt = mp.memoryTypes[g_vramFailType];
+        if (mt.heapIndex < mp.memoryHeapCount) {
+            LogLine("MEMORY: (%s) failing type %u -> heap %u (%.0f MB, %s), propertyFlags=0x%X", why,
+                g_vramFailType, mt.heapIndex,
+                static_cast<double>(mp.memoryHeaps[mt.heapIndex].size) / (1024.0 * 1024.0),
+                (mp.memoryHeaps[mt.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? "DEVICE_LOCAL" : "host",
+                (unsigned)mt.propertyFlags);
+        }
+    }
+}
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pInfo,
     const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory) {
@@ -8910,6 +8952,19 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pInfo,
                 LogLine("MEMORY:   2) lower texture quality and resolution in the game menu");
                 LogLine("MEMORY:   3) do NOT raise BrightnessGain or ResolutionScale - both cost extra VRAM");
                 LogLine("MEMORY:   proof: if the log has no 'SPIRV: shader replacement ACCEPTED' line, no replacement was used in this run");
+                if (pInfo) {
+                    // The number that decides the advice: repeated small requests mean the
+                    // game has no room left, a single large one means a specific resource
+                    // (a texture or a render target) is what does not fit.
+                    g_vramFailType = pInfo->memoryTypeIndex;
+                    LogLine("MEMORY:   the failing request was %.1f MB",
+                        static_cast<double>(pInfo->allocationSize) / (1024.0 * 1024.0));
+                }
+                LogVramState("out of memory");
+                // What the proxy was doing on this thread: a failure inside pipeline
+                // creation is a different story from one during texture streaming, and
+                // the job name is already tracked for the slow-call logging.
+                if (t_job[0]) LogLine("MEMORY:   proxy job in flight here: %s", t_job);
             }
         }
     } else {
