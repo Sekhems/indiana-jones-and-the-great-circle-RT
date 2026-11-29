@@ -147,7 +147,7 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v35";
+    constexpr const char* kProxyVersion = "v35b";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
@@ -2601,6 +2601,14 @@ namespace {
 // Pure C++17, no Windows dependencies (unit-tested offline with spirv-val).
 // ---------------------------------------------------------------------------
 namespace spvrw {
+    // How often a rewritten module asked for an object<->world transform and got the
+    // identity instead of the zero matrix (v34/v35). Zero means the change cannot explain
+    // any difference in the picture, and that is worth knowing before reading a screenshot.
+    // It is declared HERE, at the top of the namespace, because the rewrite that answers
+    // the transform sits a thousand lines above the other light counters - declaring it
+    // down there next to its siblings is how the v35 build failed with "undeclared
+    // identifier" while every offline check passed.
+    volatile LONG g_lightRqMatrices = 0;
 // generated from spirv.core.grammar.json
 struct SpvOpDesc { uint16_t op; const char* kinds; };
 static const SpvOpDesc kSpvOps[] = {
@@ -5818,11 +5826,6 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
     // a reader immediately whether the darkness is "rewritten to nothing" or "nothing
     // to rewrite with".
     volatile LONG g_lightRqShaders = 0, g_lightRqRewritten = 0, g_lightRqWithheld = 0;
-    // How often a rewritten module asked for an object<->world transform and got the
-    // identity instead of the zero matrix (v34). Zero here means the change cannot
-    // explain any difference in the picture, and that is worth knowing before reading
-    // a screenshot.
-    volatile LONG g_lightRqMatrices = 0;
     // Why a lookup missed: no module of this stage is even close (expected - the folder
     // holds a handful of files, the game compiles hundreds), or a plausible candidate
     // was rejected by the thresholds (actionable).

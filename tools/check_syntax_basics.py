@@ -199,6 +199,49 @@ def check_declaration_order(code_lines):
     return problems
 
 
+def check_global_declaration_order(code_lines):
+    """Every `g_...` global must be declared before the line that uses it.
+
+    This is the failure that produced the v35 build error: a counter was added next to
+    its siblings a thousand lines below the rewrite that increments it, and MSVC stopped
+    with "undeclared identifier" while every offline test passed - the fixture harness
+    declares its own stand-in, so it never saw the real file's order at all.
+
+    Only names defined exactly once are checked. C++ needs a declaration (not
+    necessarily the definition) before use, so a name defined twice is reported by the
+    namespace-scope check instead, and an explicit `extern` forward declaration counts
+    as "declared" here - that is exactly what it is for.
+    """
+    decl = re.compile(r'^\s{0,8}(?:static\s+)?(?:volatile\s+)?(?:LONG|DWORD|int|bool|float|double|'
+                      r'unsigned|uint32_t|uint64_t|size_t|std::\w+)\b[^;(]*?\b(g_\w+)\s*(?:=|;|\{|\(|\[)')
+    first_decl = {}
+    multiple = set()
+    for i, line in enumerate(code_lines):
+        m = decl.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        if name in first_decl:
+            multiple.add(name)
+        else:
+            first_decl[name] = i
+    problems = []
+    for name, at in first_decl.items():
+        if name in multiple:
+            continue
+        for i in range(at):
+            line = code_lines[i]
+            if not re.search(r'\b' + re.escape(name) + r'\b', line):
+                continue
+            # "extern volatile LONG g_x;" is a declaration, which is all C++ asks for.
+            if re.search(r'\bextern\b', line):
+                break
+            problems.append((i + 1, "'%s' is used here but declared on line %d"
+                                    % (name, at + 1)))
+            break
+    return problems
+
+
 def main() -> int:
     text = SOURCE.read_bytes().decode('utf-8')
     lines = [l.rstrip('\r') for l in text.split('\n')]
@@ -207,6 +250,7 @@ def main() -> int:
     code = strip_code(lines)
     problems += check_balance(code)
     problems += check_declaration_order(code)
+    problems += check_global_declaration_order(code)
     if problems:
         seen = set()
         for n, msg in sorted(problems):
@@ -216,8 +260,9 @@ def main() -> int:
             print('FAIL: dllmain.cpp(%d): %s' % (n, msg))
         print('%d problem(s) that MSVC would report as a build error' % len(seen))
         return 1
-    print('OK: no unclosed literals, all braces/parentheses balance, and the known '
-          'declare-before-use cases in vkCreateShaderModule are in order')
+    print('OK: no unclosed literals, all braces/parentheses balance, no global is used '
+          'before it is declared, and the known declare-before-use cases in '
+          'vkCreateShaderModule are in order')
     return 0
 
 
