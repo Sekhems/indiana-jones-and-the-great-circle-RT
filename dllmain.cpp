@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v32";
+    constexpr const char* kProxyVersion = "v33";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "RayMissMode=2 (OCCLUDED): the invented ray now reports a surface blocking it at its own origin with the ray's own direction as the surface normal. Both earlier answers - a hit far away and a clean miss - leave the shadowed tarp and the characters' faces pure black, and RayMissDistance changes nothing, so the answer being transparent was the problem: a lighting term multiplies a transparent answer by zero. A hit at T=0 is not transparent, so the surface is lit instead of switched off";
+    constexpr const char* kProxyBuildNotes = "BlankShader now proves itself before it is used: the driver is asked once whether it accepts the hand-written marking module, and the answer is in the log, so a refused module can no longer masquerade as 'this shader is innocent'. RayMissMode=2 answers a world-space ray direction read with the ray's own direction, which is what a hit at the fragment's origin reports";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -5154,6 +5154,15 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // direction/origin and the type is a float3 of the same width. A module with
         // several ray queries is not handled specially: the first one wins, which is
         // right for the single-ray-per-invocation pattern these shaders use.
+        // Every world-space direction read that can be built from what the module itself
+        // states gets the ray's OWN direction - the value the shader passed to
+        // OpRayQueryInitializeKHR. That is the only answer about a direction that is
+        // both truthful and useful: it is what a real hit at T=0 reports (the ray came in
+        // along exactly this vector), and it keeps a lighting shader's dot(normal, -ray)
+        // meaningful instead of feeding it an axis nobody chose. The axis +Z is used only
+        // when the initialiser's direction is not a plain three-component float vector
+        // that can be named again.
+        std::unordered_map<uint32_t, uint32_t> dirValueByType;
         std::vector<uint32_t> rayDirComp, rayOrgComp;
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
@@ -5172,37 +5181,12 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             const std::vector<uint32_t>* comps = nullptr;
             if (I.op == 6027 || I.op == 6029) comps = &rayDirComp;
             else if (I.op == 6028 || I.op == 6030) comps = &rayOrgComp;
-            if (missMode == 2) {
-                // OCCLUDED: the hit is at the ray's own origin, so the normal of the
-                // blocking surface is +Z in world space - the same normal RayMissReply
-                // reports. A world-space direction read (6029) therefore answers +Z.
-                // Object-space reads keep the forwarded value, because the object space
-                // of an invented hit has no meaning.
-                if (I.op == 6029) {
-                    auto v2 = tt.vecOf.find(resultType);
-                    if (v2 != tt.vecOf.end() && tt.vecCount[resultType] == 3 &&
-                        tt.floatWidth.count(v2->second) && tt.floatWidth[v2->second] == 32) {
-                        const uint64_t key = (static_cast<uint64_t>(resultType) << 32) | 0x2000u;
-                        auto it2 = constCache.find(key);
-                        if (it2 != constCache.end()) { replValue[resultId] = it2->second; continue; }
-                        const uint32_t nz = constFor(v2->second, 2);      // +1.0
-                        const uint32_t zz = constFor(v2->second, 0);      //  0.0
-                        if (nz && zz) {
-                            const uint32_t cv = bound++;
-                            constEmit.push_back((6u << 16) | 44u);        // OpConstantComposite
-                            constEmit.push_back(resultType); constEmit.push_back(cv);
-                            constEmit.push_back(zz); constEmit.push_back(zz); constEmit.push_back(nz);
-                            constCache[key] = cv;
-                            replValue[resultId] = cv;
-                            continue;
-                        }
-                    }
-                }
-            }
             if (comps && comps->size() == 3) {
                 auto v = tt.vecOf.find(resultType);
                 if (v != tt.vecOf.end() && tt.vecCount[resultType] == 3 &&
                     tt.floatWidth.count(v->second) && tt.floatWidth[v->second] == 32) {
+                    // The composite built just below is "the ray's own direction" for this
+                    // result type; OCCLUDED mode reuses it for world-space direction reads.
                     const uint64_t key = (static_cast<uint64_t>(resultType) << 32) | 0x1000u;
                     auto it = constCache.find(key);
                     if (it != constCache.end()) { replValue[resultId] = it->second; continue; }
@@ -5215,7 +5199,32 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                     constEmit.push_back((*comps)[2]);
                     constCache[key] = cv;
                     replValue[resultId] = cv;
+                    if (I.op == 6027 || I.op == 6029) dirValueByType[resultType] = cv;
                     continue;
+                }
+            }
+            if (missMode == 2 && I.op == 6029) {
+                // OCCLUDED, fallback: the module's own direction could not be named again
+                // (a non-vec3 result type, or an initialiser whose components are not
+                // scalars). Answer the axis the reply's normal is built from, so the two
+                // still agree, instead of forwarding nothing.
+                auto v2 = tt.vecOf.find(resultType);
+                if (v2 != tt.vecOf.end() && tt.vecCount[resultType] == 3 &&
+                    tt.floatWidth.count(v2->second) && tt.floatWidth[v2->second] == 32) {
+                    const uint64_t key = (static_cast<uint64_t>(resultType) << 32) | 0x2000u;
+                    auto it2 = constCache.find(key);
+                    if (it2 != constCache.end()) { replValue[resultId] = it2->second; continue; }
+                    const uint32_t nz = constFor(v2->second, 2);      // +1.0
+                    const uint32_t zz = constFor(v2->second, 0);      //  0.0
+                    if (nz && zz) {
+                        const uint32_t cv = bound++;
+                        constEmit.push_back((6u << 16) | 44u);        // OpConstantComposite
+                        constEmit.push_back(resultType); constEmit.push_back(cv);
+                        constEmit.push_back(zz); constEmit.push_back(zz); constEmit.push_back(nz);
+                        constCache[key] = cv;
+                        replValue[resultId] = cv;
+                        continue;
+                    }
                 }
             }
             uint32_t cv = constFor(resultType, kindForOp(I.op, missMode));
@@ -8072,6 +8081,37 @@ if (si.rewritten) return std::string();
         if (!real || !device) return false;
         const uint32_t* code = kill ? kDiscardFragmentModule : kBlankFragmentModule;
         const size_t bytes = kill ? sizeof(kDiscardFragmentModule) : sizeof(kBlankFragmentModule);
+        // One honest check per run: does THIS driver accept the hand-written module at all?
+        // Without it a refused module looks exactly like "the shader is innocent" - the
+        // surface stays as it was and the experiment answers nothing. The result says
+        // which of the two happened, and the module handle is destroyed again.
+        static volatile LONG probeState = 0;   // 0 = not asked, 1 = ok, 2 = refused
+        if (probeState == 0) {
+            VkShaderModuleCreateInfo pci{};
+            pci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            pci.codeSize = bytes;
+            pci.pCode = code;
+            VkShaderModule probe = VK_NULL_HANDLE;
+            VkResult pr = VK_ERROR_UNKNOWN;
+            const bool ran = g_spvCfg.catchDriverCrash ? SehRun([&]() { pr = real(device, &pci, nullptr, &probe); })
+                                                       : (pr = real(device, &pci, nullptr, &probe), true);
+            const bool accepted = ran && pr == VK_SUCCESS && probe != VK_NULL_HANDLE;
+            if (probe != VK_NULL_HANDLE) {
+                auto destroy = RealExport<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
+                if (destroy) destroy(device, probe, nullptr);
+            }
+            if (!accepted) {
+                LogLine("SPIRV: BlankShader CANNOT WORK on this driver: it refused the hand-written %s module "
+                    "(result=%d, driverCallRan=%d, %zu bytes). Every hash below will therefore be passed through "
+                    "UNCHANGED, and \"the surface did not turn pink\" means nothing about that shader.",
+                    kill ? "discard" : "pink", (int)pr, ran ? 1 : 0, bytes);
+            } else {
+                LogLine("SPIRV: BlankShader: the driver accepted the hand-written %s module - marking is live",
+                    kill ? "discard" : "pink");
+            }
+            InterlockedExchange(&probeState, accepted ? 1 : 2);
+        }
+        if (probeState == 2) return false;
         VkShaderModuleCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         ci.codeSize = bytes;
@@ -8935,7 +8975,8 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
                     return VK_SUCCESS;
                 }
                 if (bn <= 20)
-                    LogLine("SPIRV: BlankShader: hash=%016llX matched but the driver refused the marking module - module passed through unchanged",
+                    LogLine("SPIRV: BlankShader: hash=%016llX matched but the marking module was refused (see the "
+                        "\"BlankShader CANNOT WORK\" line at startup for the driver's result code) - module passed through unchanged",
                         (unsigned long long)originalHash);
             }
         }
@@ -9222,11 +9263,20 @@ if (g_spvCfg.lowerFp16AndInt16 && (si.caps.find("Float16") != std::string::npos 
     // nothing to lower it into. Saying so once per run explains the follow-up question
     // ("why were 26 modules replaced by 'nothing'?") without needing anyone to read code.
     if (si.deny && si.rtStage) {
-        static volatile LONG rtStageLogged = 0;
+        // How many there are matters: a run with ZERO ray-tracing stages confirms that the
+        // all-or-nothing RT policy kept the game from building any, and that is worth
+        // knowing before anyone looks for a missing picture in 26 withheld modules. The
+        // log used to say this only for the first one, so "no such line" and "no such
+        // modules" looked the same.
+        static volatile LONG rtStageLogged = 0, rtStageCount = 0;
+        const LONG rs = InterlockedIncrement(&rtStageCount);
+        if (rs <= 20)
+            LogLine("SPIRV: shader #%ld is a ray-tracing stage module (model=%u) - withheld (neutral module, draws nothing). "
+                "Count so far: %ld", n, si.model, (long)rs);
         if (InterlockedIncrement(&rtStageLogged) == 1)
-            LogLine("SPIRV: shader #%ld is a ray-tracing stage module (model=%u). Such modules cannot be rewritten, "
-                "so they are replaced by a neutral module (draws nothing, no crash) - this is a consequence of the "
-                "RT POLICY line above, not a replacement failure", n, si.model);
+            LogLine("SPIRV: a ray-tracing stage module cannot be rewritten into a raster shader; it is replaced by a "
+                "neutral module so the driver never sees an RT stage. This is the RT POLICY above, not a failure - and "
+                "if this line is absent from the log, the game built no RT stages at all");
     }
     // A summary every 50 modules: the definitive one is logged at process detach, but a
     // game that is force-closed (or crashes) never gets there, and then the log has no

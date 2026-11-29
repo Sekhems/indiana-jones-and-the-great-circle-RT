@@ -479,12 +479,12 @@ def fixture_ray_direction(mode=0):
     a.inst(B, 253, [])
     a.inst(B, 56, [])
     if mode == 2:
-        # OCCLUDED: the world-space ray direction answers the blocking surface's own
-        # normal (+Z), because the hit is at the ray's origin. If a shader builds its
-        # light direction from this (a very common pattern), it must come out as a valid
-        # unit vector pointing at the viewer - not as the forwarded ray direction, and not
-        # as zero.
-        return a.words(), [(out_dir, 0, 'composite %d %d %d' % (0x00000000, 0x00000000, 0x3F800000))]
+        # OCCLUDED: the world-space ray direction answers the ray's OWN direction, which is
+        # what a hit at T = 0 reports - the fragment was reached by a ray travelling along
+        # exactly this vector. It must therefore equal the initialiser, not an axis that
+        # nobody chose and not zero. A lighting shader that builds a light direction from
+        # it then gets a real unit vector.
+        return a.words(), [(out_dir, 0, 'composite %d %d %d' % (0x3F333333, 0x00000000, 0xBF333333))]
     # 0.7, 0.0, -0.7 as bit patterns, exactly what the initialiser named.
     return a.words(), [(out_dir, 0, 'composite %d %d %d' % (0x3F333333, 0x00000000, 0xBF333333))]
 
@@ -558,7 +558,7 @@ def main():
                                               ('traversal loop (MISS)', fixture_textured, None, 1),
                                               ('traversal loop (OCCLUDED)', fixture_textured, None, 2),
                                               ('ray direction', fixture_ray_direction, None, 0),
-                                              ('occluded world direction', fixture_ray_direction, None, 2),
+                                              ('occluded world direction = the ray own direction', fixture_ray_direction, None, 2),
                                               ('types without a constant', fixture_unsupported, None, 0)):
             words, want = builder(mode)
             if distance is not None:
