@@ -395,7 +395,20 @@ def fixture_textured(mode=0):
     # an unshaded, black-looking patch wherever the ray is traced. (1,0) means "you are on
     # the first vertex", so interpolating anything there returns that vertex's own value,
     # which is the same +Z this reply reports as the normal.
-    if mode == 1:
+    if mode == 2:
+        # OCCLUDED: the surface blocks the ray at its own origin. Type and front face say
+        # "a real hit", the distance is 0 so the shadow/occlusion maths saturates, and the
+        # barycentrics still name the first vertex so nothing disagrees with the normal.
+        # This is the reply that a lighting shader cannot turn into zero - the whole point
+        # of the mode.
+        want = [
+            (hdist, 0x00000000, 'float'),   # T = 0: blocked right here
+            (htype, 1, 'int'),              # IntersectionType = triangle (a real hit)
+            (hfront, 1, 'booltrue'),
+            (proceed, 0, 'boolfalse'),
+            (hbary, 0x3F800000, 'compositebary'),
+        ]
+    elif mode == 1:
         # MISS: every intersection read says "nothing hit", so the shader takes its
         # sky/ambient path instead of looking up a material that is not there.
         want = [
@@ -421,7 +434,7 @@ def fixture_textured(mode=0):
     return a.words(), want
 
 
-def fixture_ray_direction():
+def fixture_ray_direction(mode=0):
     """A read of the ray's own direction must be the direction the shader stated in
     OpRayQueryInitializeKHR, not zero.
 
@@ -465,11 +478,18 @@ def fixture_ray_direction():
     a.inst(B, 6029, [v3, out_dir, var_rq])     # OpRayQueryGetWorldRayDirectionKHR
     a.inst(B, 253, [])
     a.inst(B, 56, [])
+    if mode == 2:
+        # OCCLUDED: the world-space ray direction answers the blocking surface's own
+        # normal (+Z), because the hit is at the ray's origin. If a shader builds its
+        # light direction from this (a very common pattern), it must come out as a valid
+        # unit vector pointing at the viewer - not as the forwarded ray direction, and not
+        # as zero.
+        return a.words(), [(out_dir, 0, 'composite %d %d %d' % (0x00000000, 0x00000000, 0x3F800000))]
     # 0.7, 0.0, -0.7 as bit patterns, exactly what the initialiser named.
     return a.words(), [(out_dir, 0, 'composite %d %d %d' % (0x3F333333, 0x00000000, 0xBF333333))]
 
 
-def fixture_unsupported():
+def fixture_unsupported(mode=0):
     """Types a constant cannot be built for, plus the matrices: the rewrite must
     still leave a module whose ids all resolve."""
     a = Asm()
@@ -536,9 +556,11 @@ def main():
         for name, builder, distance, mode in (('traversal loop (HIT)', fixture_textured, None, 0),
                                               ('RayMissDistance=3', fixture_textured, 3.0, 0),
                                               ('traversal loop (MISS)', fixture_textured, None, 1),
+                                              ('traversal loop (OCCLUDED)', fixture_textured, None, 2),
                                               ('ray direction', fixture_ray_direction, None, 0),
+                                              ('occluded world direction', fixture_ray_direction, None, 2),
                                               ('types without a constant', fixture_unsupported, None, 0)):
-            words, want = builder(mode) if builder is fixture_textured else builder()
+            words, want = builder(mode)
             if distance is not None:
                 # Same module, different ini value: the distance constant must follow.
                 bits = struct.unpack('<I', struct.pack('<f', distance))[0]

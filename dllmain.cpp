@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v31";
+    constexpr const char* kProxyVersion = "v32";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "BlankShader=N: the named fragment modules (or every ray-query fragment module with BlankShader=rt) are replaced by a shader that paints opaque pink, so a surface that turns pink names the module that paints it - the black zones can now be traced to a shader instead of being guessed at";
+    constexpr const char* kProxyBuildNotes = "RayMissMode=2 (OCCLUDED): the invented ray now reports a surface blocking it at its own origin with the ray's own direction as the surface normal. Both earlier answers - a hit far away and a clean miss - leave the shadowed tarp and the characters' faces pure black, and RayMissDistance changes nothing, so the answer being transparent was the problem: a lighting term multiplies a transparent answer by zero. A hit at T=0 is not transparent, so the surface is lit instead of switched off";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -4869,7 +4869,30 @@ inline bool LowerFp16Alu(const uint32_t* in, size_t n, std::vector<uint32_t>& ou
     //             ANY per-vertex attribute at these coordinates returns that vertex's own
     //             value, whatever the shader happens to interpolate
     // The first vertex carries the same +Z normal, so every path agrees.
-    constexpr float kRayMissNormalZ = 1.0f;
+    // ---- the only reply that makes the game draw these surfaces at all --------
+    // Measured on the user's R7 200 by changing one ini value at a time:
+    //   RayMissMode=1 ("nothing was hit" -> the sky/ambient branch) with RayMissDistance
+    //   that does nothing in that mode: the shadowed tarp is still pure black.
+    //   RayMissMode=0 ("a hit at 1000 m") and RayMissMode=0 with T=0: the same darkness.
+    //   RewriteRayQuery=0 (the rewrite does not run at all): the whole scene goes black,
+    //   which is what a module the driver never receives looks like.
+    // So the ray answer is NOT what makes those surfaces black. What the game's lighting
+    // shaders do with ANY self-consistent transparent answer - sky lookup included - is
+    // return zero. A surface then has no specular highlight, no shadow gradient and no
+    // alpha: it reads as a black cut-out, which is exactly what the screenshots show
+    // (black tarp, black character faces, black eyes).
+    //
+    // The one thing a lighting term cannot turn into zero is an opaque surface OCCLUDING
+    // the ray at its own origin. A real ray tracer would return that whenever the
+    // occlusion/shadow query starts inside geometry - a failure case ordinary engines
+    // treat as "this fragment is inside something, leave it lit". In ray-query terms it is
+    // a hit at T = 0 with the ray's own direction reported as the surface normal, so
+    // dot(normal, light) is positive for a light in front and the shader lights the
+    // surface instead of multiplying it by zero.
+    // This is RayMissMode=2 ("OCCLUDED"), opt-in, and it is the last answer that has not
+    // been tried; the two documented ones are exhausted.
+    constexpr float kRayMissNormalZ = 1.0f;      // the invented surface faces +Z
+    constexpr float kRayOccludedDistance = 0.0f;
     constexpr float kRayMissBary0 = 1.0f;
     constexpr float kRayMissBary1 = 0.0f;
     // The distance is not a constant of the rewrite: it is what decides whether the hit
@@ -5075,7 +5098,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         //   6024 Barycentrics          6025 FrontFace       6026 CandidateAABBOpaque
         //   6027/6028 object ray dir/origin   6029/6030 world ray dir/origin
         //   6031/6032 object<->world matrices
-        auto kindForOp = [](uint32_t op, bool miss) -> int {
+        // mode 0 = HIT, 1 = MISS, 2 = OCCLUDED (see kRayOccludedDistance).
+        const int missMode = g_spvCfg.rayMissMode;
+        auto kindForOp = [](uint32_t op, int mode) -> int {
+            const bool miss = (mode == 1);          // every intersection read says "nothing"
+            const bool occl = (mode == 2);           // every intersection read says "blocked here"
             switch (op) {
             // 0 = zero, 1 = the hit distance, 2 = normal z, 3 = one third, 4 = one
             case 4477: return 0;   // Proceed: NO more candidates. Must stay false, or the
@@ -5084,7 +5111,10 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // miss mode: type 0, distance 0, no front face, nothing solid. That is the
             // combination the shaders test with `if (type == 0) return sky;`.
             case 4479: return miss ? 0 : 4;   // IntersectionType: 0 = none, 1 = triangle
-            case 6018: return miss ? 0 : 1;   // IntersectionT: 0 = no hit, else the distance
+            // T = 0 for the occluding reply: the surface blocks the ray exactly at its
+            // own origin, which is what makes the shadow/occlusion maths saturate in the
+            // "lit" direction instead of fading to nothing.
+            case 6018: return miss ? 0 : (occl ? 0 : 1);   // IntersectionT
             // Barycentrics: kind 5 = the miss reply's own coordinates, NOT one third. The
             // invented triangle's first vertex is the whole reason the other answers agree
             // with each other (see RayMissReply), so both components come from that one
@@ -5142,6 +5172,33 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             const std::vector<uint32_t>* comps = nullptr;
             if (I.op == 6027 || I.op == 6029) comps = &rayDirComp;
             else if (I.op == 6028 || I.op == 6030) comps = &rayOrgComp;
+            if (missMode == 2) {
+                // OCCLUDED: the hit is at the ray's own origin, so the normal of the
+                // blocking surface is +Z in world space - the same normal RayMissReply
+                // reports. A world-space direction read (6029) therefore answers +Z.
+                // Object-space reads keep the forwarded value, because the object space
+                // of an invented hit has no meaning.
+                if (I.op == 6029) {
+                    auto v2 = tt.vecOf.find(resultType);
+                    if (v2 != tt.vecOf.end() && tt.vecCount[resultType] == 3 &&
+                        tt.floatWidth.count(v2->second) && tt.floatWidth[v2->second] == 32) {
+                        const uint64_t key = (static_cast<uint64_t>(resultType) << 32) | 0x2000u;
+                        auto it2 = constCache.find(key);
+                        if (it2 != constCache.end()) { replValue[resultId] = it2->second; continue; }
+                        const uint32_t nz = constFor(v2->second, 2);      // +1.0
+                        const uint32_t zz = constFor(v2->second, 0);      //  0.0
+                        if (nz && zz) {
+                            const uint32_t cv = bound++;
+                            constEmit.push_back((6u << 16) | 44u);        // OpConstantComposite
+                            constEmit.push_back(resultType); constEmit.push_back(cv);
+                            constEmit.push_back(zz); constEmit.push_back(zz); constEmit.push_back(nz);
+                            constCache[key] = cv;
+                            replValue[resultId] = cv;
+                            continue;
+                        }
+                    }
+                }
+            }
             if (comps && comps->size() == 3) {
                 auto v = tt.vecOf.find(resultType);
                 if (v != tt.vecOf.end() && tt.vecCount[resultType] == 3 &&
@@ -5161,7 +5218,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                     continue;
                 }
             }
-            uint32_t cv = constFor(resultType, kindForOp(I.op, g_spvCfg.rayMissMode == 1));
+            uint32_t cv = constFor(resultType, kindForOp(I.op, missMode));
             if (!cv) {
                 // A type no constant can be built for (a matrix, say). OpConstantNull is
                 // legal for any type made of scalars, vectors, matrices and arrays, and it
@@ -8986,8 +9043,10 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
         static volatile LONG rqBannerDone = 0;
         if (InterlockedExchange(&rqBannerDone, 1) == 0)
             LogLine("SPIRV: ray reads answer %s, T=%.1f, normal=(0,0,1), barycentrics=(%.1f,%.1f,0) - the invented hit is the first vertex of an imaginary triangle, so every per-vertex lookup agrees with the normal it reports; direction/origin are the shader's own (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",
-                g_spvCfg.rayMissMode == 1 ? "MISS (type=0, the sky/ambient path)" : "HIT (type=triangle)",
-                g_spvCfg.rayMissDistance,
+                g_spvCfg.rayMissMode == 1 ? "MISS (type=0, the sky/ambient path)"
+                    : (g_spvCfg.rayMissMode == 2 ? "OCCLUDED (type=triangle at T=0, an opaque surface blocking the ray at its own origin - world ray direction answered as (0,0,1))"
+                                                 : "HIT (type=triangle)"),"
+                g_spvCfg.rayMissMode == 2 ? 0.0f : g_spvCfg.rayMissDistance,
                 static_cast<double>(spvrw::kRayMissBary0), static_cast<double>(spvrw::kRayMissBary1),
                 g_spvCfg.rayMissMode, g_spvCfg.rayMissDistance, g_spvCfg.brightness);
         if (spvrw::StripRayQuery(code, nWords, rewritten, err)) {
