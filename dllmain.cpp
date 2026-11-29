@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v40";
+    constexpr const char* kProxyVersion = "v41";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "RayQueryCensus=N writes into the log what each rewritten shader asks a ray: how many queries it starts, whether it runs a Proceed loop, whether it branches on the intersection type and whether it compares the distance. That is the difference between a yes/no shadow test and a real trace, and every earlier attempt changed the answer without ever knowing which of the two it was answering";
+    constexpr const char* kProxyBuildNotes = "The census now says how many of the ray-tracing modules actually start a ray: in the v40 log all 93 fragment modules initialise a query and trace, while 93 vertex modules carry the capability and never use it. A module with no query is reported as such instead of being described as a ray user";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2631,6 +2631,9 @@ namespace spvrw {
     // dropped the rest: a run reported "93 fragment / 3 compute" while 189 modules had
     // been rewritten, so 93 modules - half of them - were missing from the one line that
     // was supposed to say where the darkness comes from.
+    // Rewritten modules that really initialise a ray query. The rest carry the capability
+    // and never use it: rewriting those cannot change a single pixel.
+    volatile LONG g_lightRqWithQueries = 0;
     volatile LONG g_lightRqRewrittenVertex = 0, g_lightRqRewrittenFragment = 0,
                   g_lightRqRewrittenCompute = 0, g_lightRqRewrittenOther = 0;
 // generated from spirv.core.grammar.json
@@ -6488,8 +6491,9 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
     void LogReplacementSummary() { spvrw::LogReplacementSummary(); }
     // Read-only view of the light counters, so the one-screen summary (which lives in
     // this namespace) can print them without reaching into spvrw's internals.
+    void NoteRqModuleHasQueries() { InterlockedIncrement(&spvrw::g_lightRqWithQueries); }
     void GetLightCounters(long& rqSeen, long& rqRewritten, long& withheld, long& matrices,
-                          long& rqVert, long& rqFrag, long& rqComp, long& rqOther) {
+                          long& rqVert, long& rqFrag, long& rqComp, long& rqOther, long& rqWithQueries) {
         rqSeen = spvrw::g_lightRqShaders;
         rqRewritten = spvrw::g_lightRqRewritten;
         withheld = spvrw::g_lightRqWithheld;
@@ -6498,6 +6502,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         rqFrag = spvrw::g_lightRqRewrittenFragment;
         rqComp = spvrw::g_lightRqRewrittenCompute;
         rqOther = spvrw::g_lightRqRewrittenOther;
+        rqWithQueries = spvrw::g_lightRqWithQueries;
     }
 
     // =======================================================================
@@ -7072,8 +7077,8 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             g_rtSpoof ? "virtual - the game cannot build RT modules on this adapter"
                       : "native - the driver handles ray tracing, the proxy does not touch those modules");
         long rqSeen = 0, rqRewritten = 0, withheld = 0, matrices = 0;
-        long rqVert = 0, rqFrag = 0, rqComp = 0, rqOther = 0;
-        GetLightCounters(rqSeen, rqRewritten, withheld, matrices, rqVert, rqFrag, rqComp, rqOther);
+        long rqVert = 0, rqFrag = 0, rqComp = 0, rqOther = 0, rqWithQueries = 0;
+        GetLightCounters(rqSeen, rqRewritten, withheld, matrices, rqVert, rqFrag, rqComp, rqOther, rqWithQueries);
         long compiled = 0, replaced = 0, vSeen = 0, vHit = 0, fSeen = 0, fHit = 0, cSeen = 0, cHit = 0;
         spvrw::GetSummaryCounters(compiled, replaced, vSeen, vHit, fSeen, fHit, cSeen, cHit);
         LogLine("PROXY SUMMARY: shaders     : %ld compiled by the game, %ld replaced from spv_replace", compiled, replaced);
@@ -7082,6 +7087,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                 vSeen, vHit, fSeen, fHit, cSeen, cHit);
         LogLine("PROXY SUMMARY: light       : %ld module(s) touch ray tracing, %ld rewritten to 'no hit', %ld withheld from the driver",
             rqSeen, rqRewritten, withheld);
+        // "189 modules touch ray tracing" included 93 vertex modules that carry the
+        // capability and never initialise a query. The number that matters is how many
+        // really trace, and it is now counted where each module is classified.
+        LogLine("PROXY SUMMARY: light       : of those, %ld initialise a ray query and %ld carry the capability only "
+            "(no query at all - rewriting them changes nothing)", rqWithQueries, rqRewritten - rqWithQueries);
         // The one line that says whether v34 can explain the picture at all. A zero here
         // means no rewritten module ever asked for an object<->world transform, so the
         // identity-matrix answer changed nothing and the darkness has another cause.
@@ -8459,10 +8469,16 @@ if (si.rewritten) return std::string();
                      wc >= 3 && lastDistId && (w[i + 3] == lastDistId || w[i + 4] == lastDistId)) ++comparesT;
             i += wc;
         }
-        const char* shape = (inits == 1 && proceeds == 0)
-            ? "SINGLE QUERY, no traversal loop -> a yes/no occlusion test (a shadow query); distance is not compared"
-            : (proceeds > 0 ? "TRAVERSAL LOOP (Proceed) -> a real trace over candidates"
-                            : "several queries, no loop -> several independent yes/no tests");
+        // The first version called a module with NO ray queries "several queries, no loop",
+        // which is how 93 vertex modules were described as ray users. A classifier that
+        // answers something for a module it never looked at is worse than no classifier:
+        // it turns "nothing here" into a finding.
+        const char* shape = (inits == 0)
+            ? "NO RAY QUERY AT ALL - this module is denied fro a ray-tracing capability it carries but never uses"
+            : (inits == 1 && proceeds == 0)
+                ? "SINGLE QUERY, no traversal loop -> a yes/no occlusion test (a shadow query); distance is not compared"
+                : (proceeds > 0 ? "TRAVERSAL LOOP (Proceed) -> a real trace over candidates"
+                                : "several queries, no loop -> several independent yes/no tests");
         LogLine("SPIRV RQ CENSUS #%ld hash=%016llX model=%u (%s): init=%d proceed=%d type=%d dist=%d bary=%d front=%d dir=%d org=%d matrix=%d | branches-on-type=%d compares-distance=%d | %s",
             n, (unsigned long long)hash, model,
             model == 0 ? "vertex" : model == 4 ? "fragment" : model == 5 ? "compute" : "other",
@@ -9260,6 +9276,16 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
     const ActiveRtDevice activeRt = GetActiveRtDevice(device);
     const ShaderCaps hwCaps = GetShaderCaps(activeRt);
     SpvInfo si = AnalyzeSpirv(code, nWords, activeRt.nativeRTP, activeRt.nativeRQ, hwCaps);
+    // Does this module start a ray at all? A module can carry the RayQueryKHR capability and
+    // never initialise a query - 93 of the 189 "ray tracing" modules in the v40 log do
+    // exactly that. Rewriting those is a no-op, and counting them as light modules made
+    // every earlier summary overstate how much of the picture the rewrite touches.
+    for (size_t q = 5; q + 1 < nWords;) {
+        const uint32_t qwc = code[q] >> 16;
+        if (qwc == 0 || q + qwc > nWords) break;
+        if ((code[q] & 0xFFFFu) == 4473u) { NoteRqModuleHasQueries(); break; }
+        q += qwc;
+    }
     si.originalHash = originalHash;
     si.replacement = didReplace;
     static volatile LONG seen = 0;
