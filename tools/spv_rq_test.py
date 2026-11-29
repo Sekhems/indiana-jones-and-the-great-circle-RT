@@ -190,22 +190,6 @@ static uint32_t CopySource(const std::vector<uint32_t>& w, uint32_t id) {
     return 0;
 }
 
-// Follow OpFNegate to the constant it negates and return that constant's bits, so a
-// fixture can state "the distance is minus the module's tMin" without hard-coding a float.
-static bool NegatedConstant(const std::vector<uint32_t>& w, uint32_t id, uint32_t& bits) {
-    const uint32_t src = CopySource(w, id);
-    if (!src) return false;
-    for (size_t i = 5; i < w.size();) {
-        const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFF;
-        if (op == 127 && wc >= 4 && w[i + 2] == src) {      // OpFNegate <type> <result> <operand>
-            uint32_t v = 0, ty = 0;
-            return ConstValue(w, w[i + 3], v, ty) ? (bits = v, true) : false;
-        }
-        i += wc;
-    }
-    return false;
-}
-
 // Is the constant behind `id` the IDENTITY matrix? A zero matrix is legal SPIR-V and
 // completely degenerate: it turns every vector into zero, so a shader converting its
 // light direction through OpRayQueryGetWorldToObjectKHR got nothing and returned black.
@@ -344,13 +328,6 @@ int main(int argc, char** argv) {
                            (int)comps.size() == got;
                 if (okv) for (int k = 0; k < got; ++k) if (comps[k] != tmp[k]) okv = false;
                 Expect(okv, "composite carries the ray's own components");
-            } else if (!strcmp(kind, "negconst")) {
-                // "<id> negconst <bits>": the value is the negation of the constant with
-                // these bits (the ray's own tMin). SHADOW mode relies on exactly this.
-                uint32_t bits = 0;
-                const bool okn = NegatedConstant(out, (uint32_t)id, bits) && bits == (uint32_t)val;
-                Expect(okn, okn ? "the distance is minus the module's own tMin"
-                                : "the distance is NOT minus the module's tMin");
             } else if (!strcmp(kind, "matident")) {
                 std::string why;
                 const bool okm = MatrixIsIdentity(out, (uint32_t)id, why);
@@ -493,15 +470,19 @@ def fixture_textured(mode=0):
             (hbary, 0x3F800000, 'compositebary'),
         ]
     elif mode == 3:
-        # SHADOW: a hit behind the ray's start. The fixture's initialiser says tMin = 0.5f
-        # (0x3F000000), so the distance must be -0.5f and GetRayTMin must still be 0.5f -
-        # the shader's own guard (tMin <= T) has to hold for a hit it was told exists.
+        # Mode 3 says "nothing here" in EVERY read, not just in the distance.
+        #
+        # This is the mistake that blacked out the whole picture: the earlier version
+        # answered type = 1 ("a triangle was hit") with the distance pushed behind the ray's
+        # start. A shadow shader asks for the TYPE, not the distance - a real intersection
+        # existing is what blocks the light - so every light in the scene reported itself
+        # shadowed and the image went black. The four answers must agree, and agreement is
+        # what this asserts: type none, no front face, no opaque AABB, Proceed false.
         want = [
-            (hdist, 0x3F000000, 'negconst'),
-            (htype, 1, 'int'),
-            (hfront, 1, 'booltrue'),
+            (hdist, 0x00000000, 'float'),   # T = 0
+            (htype, 0, 'int'),              # IntersectionType = none  <- the one that blocks light
+            (hfront, 0, 'boolfalse'),
             (proceed, 0, 'boolfalse'),
-            (hbary, 0x3F800000, 'compositebary'),
         ]
     elif mode == 1:
         # MISS: every intersection read says "nothing hit", so the shader takes its
@@ -638,7 +619,7 @@ FIXTURE_MATRIX_READS = {
     'RayMissDistance=3': 0,
     'traversal loop (MISS)': 0,
     'traversal loop (OCCLUDED)': 0,
-    'traversal loop (SHADOW: hit behind the start)': 0,
+    'traversal loop (SHADOW: says nothing is there)': 0,
     'ray direction': 0,
     'occluded world direction = the ray own direction': 0,
     'types without a constant': 1,
@@ -673,7 +654,7 @@ def main():
                                               ('RayMissDistance=3', fixture_textured, 3.0, 0),
                                               ('traversal loop (MISS)', fixture_textured, None, 1),
                                               ('traversal loop (OCCLUDED)', fixture_textured, None, 2),
-                                              ('traversal loop (SHADOW: hit behind the start)', fixture_textured, None, 3),
+                                              ('traversal loop (SHADOW: says nothing is there)', fixture_textured, None, 3),
                                               ('ray direction', fixture_ray_direction, None, 0),
                                               ('occluded world direction = the ray own direction', fixture_ray_direction, None, 2),
                                               ('types without a constant', fixture_unsupported, None, 0)):

@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v38";
+    constexpr const char* kProxyVersion = "v39";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "RayMissMode is read for real now: the parser accepted only 0 and 1, so RayMissMode=2 from the ini became 0 (HIT) and the last two runs measured a mode they were not in. RayMissMode=3 answers a hit BEHIND the ray start (T = minus the ray's own tMin), which is the one answer that makes a shadow query say LIT without lying about the surface";
+    constexpr const char* kProxyBuildNotes = "RayMissMode is read for real (0..3): until v38 the parser kept only 0 and 1, so RayMissMode=2 from the ini became HIT and the last runs measured a mode they were not in. Mode 3 makes every ray-query read agree that nothing is there - type none, no front face, T 0 - because a shadow shader asks for the TYPE, and type=1 alone blocks a light";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -5175,7 +5175,15 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         auto kindForOp = [](uint32_t op, int mode) -> int {
             const bool miss = (mode == 1);          // every intersection read says "nothing"
             const bool occl = (mode == 2);           // every intersection read says "blocked here"
-            const bool shadow = (mode == 3);         // a hit BEHIND the ray start: lit, exact
+            // Mode 3 is not a fourth kind of intersection: it is MISS said in every way
+            // the shader can read it. A shadow shader does not compare distances, it asks
+            // IntersectionType: type == 1 is "something was hit", and that alone makes the
+            // light blocked. So type 0 AND T 0 AND no front face AND Proceed false all say
+            // the same thing instead of contradicting each other - which is exactly what
+            // the previous SHADOW attempt did (type 1, distance behind the start): type 1
+            // meant "hit", so every light in the scene reported itself shadowed and the
+            // whole picture went black, the signature of a shader answering "BLOCKED".
+            const bool shadow = (mode == 3);         // MISS in every read at once
             switch (op) {
             // 0 = zero, 1 = the hit distance, 2 = normal z, 3 = one third, 4 = one,
             // 5 = barycentrics, 6 = identity matrix, 7 = a distance behind the ray's start
@@ -5184,7 +5192,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // Everything that describes the INTERSECTION reads the same "nothing hit" in
             // miss mode: type 0, distance 0, no front face, nothing solid. That is the
             // combination the shaders test with `if (type == 0) return sky;`.
-            case 4479: return miss ? 0 : 4;   // IntersectionType: 0 = none, 1 = triangle
+            case 4479: return (miss || shadow) ? 0 : 4;   // IntersectionType: 0 = none, 1 = triangle
             // T = 0 for the occluding reply: the surface blocks the ray exactly at its
             // own origin, which is what makes the shadow/occlusion maths saturate in the
             // "lit" direction instead of fading to nothing.
@@ -5195,20 +5203,20 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // still returns a real surface instead of a transparent miss. OCCLUDED at
             // T = 0 does the opposite - it says "something is exactly here", which is
             // what makes a shadow query report "blocked" and a surface go black.
-            case 6018: return miss ? 0 : (occl ? 0 : (shadow ? 7 : 1));   // IntersectionT
+            case 6018: return (miss || shadow) ? 0 : (occl ? 0 : 1);   // IntersectionT
             // Barycentrics: kind 5 = the miss reply's own coordinates, NOT one third. The
             // invented triangle's first vertex is the whole reason the other answers agree
             // with each other (see RayMissReply), so both components come from that one
             // place instead of being two separate literals.
-            case 6024: return miss ? 0 : 5;
-            case 6025: return miss ? 0 : 4;   // FrontFace: false on a miss
+            case 6024: return (miss || shadow) ? 0 : 5;
+            case 6025: return (miss || shadow) ? 0 : 4;   // FrontFace: false on a miss
             case 6019: case 6020: case 6021: case 6022: case 6023: return 0;
             // tMin, read straight off the module's initialiser (v38). Answering 0 here made
             // the reply self-contradictory whenever the game's tMin was above zero: the
             // shader's own guard (tMin <= T) failed for a hit it had just been told existed.
-            case 6016: return shadow ? 8 : 0;
+
             case 6017: return 0;     // ray flags: nothing truthful can be said, keep 0
-            case 6026: return miss ? 0 : 4;   // CandidateAABBOpaque
+            case 6026: return (miss || shadow) ? 0 : 4;   // CandidateAABBOpaque
             // Direction and origin are forwarded from the initialiser in pass 2b, never
             // built here; these never reach this function.
             case 6027: case 6028: case 6029: case 6030: return 0;
@@ -5252,72 +5260,45 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // that can be named again.
         std::unordered_map<uint32_t, uint32_t> dirValueByType;
         std::vector<uint32_t> rayDirComp, rayOrgComp;
-        // The ray's own tMin. SHADOW mode needs it: "a hit behind the start" is -tMin, and
-        // answering a made-up number would make the reply disagree with the guard the shader
-        // itself wrote (tMin <= T). This is the module's constant, reused, not invented.
-        uint32_t rayTminId = 0;
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
             if (I.op == 4473 && I.wc >= 9) {
                 rayOrgComp = { w[2], w[3], w[4] };
                 rayDirComp = { w[6], w[7], w[8] };
-                rayTminId = w[5];
                 break;
             }
         }
-        uint32_t negTminId = 0;
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
             if (!IsRqValueOp(I.op) || I.wc < 3) continue;
             const uint32_t resultType = w[1], resultId = w[2];
-            // SHADOW (mode 3): one honest number instead of an invented surface.
-            //   IntersectionT = -tMin: the intersection lies BEHIND the ray's start, so no
-            //   occlusion comparison (T < tMax) can succeed and nothing is shadowed, while a
-            //   material lookup still finds a surface rather than a transparent miss;
-            //   GetRayTMin answers the module's own tMin, so its guard (tMin <= T) holds.
-            // OCCLUDED at T = 0 is the opposite claim - "something is exactly here" - which
-            // is what a shadow query reads as "blocked". This is the answer that has not
-            // been measured, and it is the only one that can make a shadow query say LIT.
-            if (missMode == 3 && (I.op == 6018 || I.op == 6016) && rayTminId) {
-                auto fw = tt.floatWidth.find(resultType);
-                if (fw != tt.floatWidth.end() && fw->second == 32) {
-                    if (I.op == 6016) { replValue[resultId] = rayTminId; continue; }
-                    if (!negTminId) {
-                        negTminId = bound++;
-                        constEmit.push_back((4u << 16) | 127u);   // OpFNegate %f32 %id %tmin
-                        constEmit.push_back(resultType);
-                        constEmit.push_back(negTminId);
-                        constEmit.push_back(rayTminId);
+            // A direction/origin read is the one case where the answer is not invented: the
+            // shader itself stated the ray in OpRayQueryInitializeKHR. Restored here after a
+            // v38 edit deleted it and left only the +Z fallback - the fallback then answered
+            // every direction read, which is why the two direction fixtures failed while the
+            // whole suite still "passed" its other checks.
+            //   6027 object-space direction, 6029 world-space direction,
+            //   6028 object-space origin,    6030 world-space origin.
+            {
+                const std::vector<uint32_t>* comps = nullptr;
+                if (I.op == 6027 || I.op == 6029) comps = &rayDirComp;
+                else if (I.op == 6028 || I.op == 6030) comps = &rayOrgComp;
+                if (comps && comps->size() == 3) {
+                    auto v = tt.vecOf.find(resultType);
+                    if (v != tt.vecOf.end() && tt.vecCount[resultType] == 3 &&
+                        tt.floatWidth.count(v->second) && tt.floatWidth[v->second] == 32) {
+                        const uint64_t key = (static_cast<uint64_t>(resultType) << 32) | 0x1000u;
+                        auto it = constCache.find(key);
+                        if (it != constCache.end()) { replValue[resultId] = it->second; continue; }
+                        const uint32_t cv = bound++;
+                        constEmit.push_back((6u << 16) | 44u);      // OpConstantComposite %v3f
+                        constEmit.push_back(resultType); constEmit.push_back(cv);
+                        constEmit.push_back((*comps)[0]); constEmit.push_back((*comps)[1]);
+                        constEmit.push_back((*comps)[2]);
+                        constCache[key] = cv;
+                        replValue[resultId] = cv;
+                        continue;
                     }
-                    replValue[resultId] = negTminId;
-                    continue;
-                }
-            }
-            // 6027 object-space ray direction, 6029 world-space ray direction,
-            // 6028 object-space origin,       6030 world-space origin.
-            const std::vector<uint32_t>* comps = nullptr;
-            if (I.op == 6027 || I.op == 6029) comps = &rayDirComp;
-            else if (I.op == 6028 || I.op == 6030) comps = &rayOrgComp;
-            if (comps && comps->size() == 3) {
-                auto v = tt.vecOf.find(resultType);
-                if (v != tt.vecOf.end() && tt.vecCount[resultType] == 3 &&
-                    tt.floatWidth.count(v->second) && tt.floatWidth[v->second] == 32) {
-                    // The composite built just below is "the ray's own direction" for this
-                    // result type; OCCLUDED mode reuses it for world-space direction reads.
-                    const uint64_t key = (static_cast<uint64_t>(resultType) << 32) | 0x1000u;
-                    auto it = constCache.find(key);
-                    if (it != constCache.end()) { replValue[resultId] = it->second; continue; }
-                    // Reuse the module's own scalar ids: no new constants, no new values,
-                    // just the composite that names them.
-                    const uint32_t cv = bound++;
-                    constEmit.push_back((6u << 16) | 44u);      // OpConstantComposite %v3f
-                    constEmit.push_back(resultType); constEmit.push_back(cv);
-                    constEmit.push_back((*comps)[0]); constEmit.push_back((*comps)[1]);
-                    constEmit.push_back((*comps)[2]);
-                    constCache[key] = cv;
-                    replValue[resultId] = cv;
-                    if (I.op == 6027 || I.op == 6029) dirValueByType[resultType] = cv;
-                    continue;
                 }
             }
             if (missMode == 2 && I.op == 6029) {
