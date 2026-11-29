@@ -6597,9 +6597,14 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         uint32_t header[5] = { kDiskCacheMagic, kDiskCacheVersion, vendor, dev,
             static_cast<uint32_t>(payload.size()) };
         out.reserve(payload.size() + 24);
-        out.insert(out.end(), reinterpret_cast<unsigned char*>(header), reinterpret_cast<unsigned char*>(header) + 20);
+        // The header is written through a const byte view: casting a const pointer to a
+        // writable one is what MSVC rejected (C2440, dropped qualifiers), and nothing here
+        // writes through it anyway.
+        const unsigned char* const headerBytes = reinterpret_cast<const unsigned char*>(header);
+        out.insert(out.end(), headerBytes, headerBytes + 20);
         const uint32_t crc = Crc32Bytes(payload.data(), payload.size());
-        out.insert(out.end(), reinterpret_cast<unsigned char*>(&crc), reinterpret_cast<unsigned char*>(&crc) + 4);
+        const unsigned char* const crcBytes = reinterpret_cast<const unsigned char*>(&crc);
+        out.insert(out.end(), crcBytes, crcBytes + 4);
         out.insert(out.end(), payload.begin(), payload.end());
         return true;
     }
