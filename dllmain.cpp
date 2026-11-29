@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v43";
+    constexpr const char* kProxyVersion = "v44";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "v43: every earlier build read OpRayQueryInitializeKHR by POSITION and this game does not use that layout - its initialiser has eight operands whose 4th is the int flags constant 247, not a distance, so v42 answered a traced ray with \"a triangle at T = 247\" and took tMin from a direction component; operands are now recognised by their TYPE (float32 = tMin, int32 = flags, a real vec3 = a direction) and the direction is forwarded only when it can be named; in adaptive mode (RayMissMode=0) a ray now answers \"nothing was hit\" in BOTH module shapes, because an invented intersection is an object reported in front of the light - measured as a 3/255 tarp beside a 131/255 wall in the same shade, and as the whole view darkening when the camera turns towards the sun";
+    constexpr const char* kProxyBuildNotes = "v44: a miss now reports the ray\x27s OWN tMax as its distance. v43 correctly stopped inventing an intersection, but answered T = 0, and T = 0 means \x22a surface sits at the ray\x27s start\x22 - total occlusion - which is why shadowed ground, crates and people stayed pure black while sunlit surfaces were already right. The far end of the ray\x27s own range is what a real query reports when nothing is hit; when a module\x27s tMax cannot be named, the RAyMissDistance value is used instead of 0. Operands continue to be read by TYPE, and the last scalar float of the initialiser is taken as tMax";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -5066,6 +5066,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                 // vector case below reuses this per-component, so the two floats cannot
                 // drift apart from the constants the normal is built from.
                 case 5: v = (baryComponent == 0) ? kRayMissBary0 : ((baryComponent == 1) ? kRayMissBary1 : 0.0f); break;
+                // kind 12: a miss reports the FAR END of its range, never 0. Zero would say
+                // "a surface sits right at the ray's start", i.e. full occlusion - which is
+                // what kept shadowed ground black after v43 while sunlit surfaces looked
+                // right. Used only when the module's own tMax cannot be named.
+                case 12: v = reply.distance; break;
                 default: v = 0.0f; break;
                 }
                 uint32_t bits = 0; memcpy(&bits, &v, 4);
@@ -5237,9 +5242,10 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // these below the scan, so the scan wrote to a shadowed copy and every value stayed
         // zero - the same ordering slip as the earlier g_lightRqMatrices build failure.
         std::vector<uint32_t> rayDirComp, rayOrgComp;
-        uint32_t rayTminId = 0, rayFlagsId = 0;
-        bool rayTminKnown = false, rayFlagsKnown = false, rayShapeUnderstood = false;
-        auto kindForOp = [traceReply, traceMiss, &rayTminKnown, &rayFlagsKnown](uint32_t op, int mode) -> int {
+        uint32_t rayTminId = 0, rayFlagsId = 0, rayTmaxId = 0;
+        bool rayTminKnown = false, rayFlagsKnown = false, rayTmaxKnown = false;
+        bool rayShapeUnderstood = false;
+        auto kindForOp = [traceReply, traceMiss, &rayTminKnown, &rayFlagsKnown, &rayTmaxKnown](uint32_t op, int mode) -> int {
             const bool miss = (mode == 1);
             const bool occl = (mode == 2);
             const bool shadow = (mode == 3);
@@ -5250,7 +5256,6 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // 10 = the ray's own flags
             case 4477: return 0;   // Proceed: NO more candidates, or the loop never ends
             case 4479: return occl ? 4 : (noHit ? 0 : 4);      // IntersectionType
-            case 6018: return noHit ? 0 : (occl ? 0 : 1);      // IntersectionT
             case 6024: return noHit ? 0 : 5;                   // Barycentrics
             case 6025: return noHit ? 0 : 4;                   // FrontFace
             case 6026: return noHit ? 0 : 4;                   // CandidateAABBOpaque
@@ -5259,6 +5264,12 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // not what was found, and getting them wrong makes its own guards meaningless.
             case 6016: return rayTminKnown ? 8 : 0;            // GetRayTMin
             case 6017: return rayFlagsKnown ? 10 : 0;          // GetRayFlags
+            // A MISS still has a distance, and it is not zero: a real ray query reports the
+            // far end of its own range. T = 0 says "there is a surface right here", which is
+            // total occlusion - the exact mistake that keeps shadowed ground black while
+            // sunlit surfaces are correct. So answer with the ray's own tMax, or the ini
+            // distance when the module's tMax cannot be named.
+            case 6018: return noHit ? 12 : (occl ? 0 : 1);     // IntersectionT
             // Direction and origin are forwarded from the initialiser in pass 2b.
             case 6027: case 6028: case 6029: case 6030: return 0;
             case 6031: case 6032:                             // object<->world: identity
@@ -5362,6 +5373,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             if (I.wc == 10 && isF32(w[6]) && isF32(w[7]) && isF32(w[8])) {
                 rayDirComp = { w[6], w[7], w[8] };
                 if (isF32(w[5])) { rayTminId = w[5]; rayTminKnown = true; }
+                if (isF32(w[9])) { rayTmaxId = w[9]; rayTmaxKnown = true; }
                 rayShapeUnderstood = true;
                 break;
             }
@@ -5373,9 +5385,20 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             //   direction's first component where tMin belongs. So here every slot means
             //   something only if its TYPE says so, and a direction that cannot be named is
             //   simply not forwarded.
+            // The LAST two scalar float32 operands are tMax and (before it) the remaining
+            // coordinate of the direction: tMax is the only float the shader states after
+            // the direction, so reading it from the end is safe on a layout we cannot name.
+            {
+                uint32_t lastF = 0, prevF = 0;
+                for (uint32_t k = 2; k < I.wc; ++k) {
+                    if (!isF32(w[k])) continue;
+                    prevF = lastF; lastF = w[k];
+                }
+                if (lastF) { rayTmaxId = lastF; rayTmaxKnown = true; }
+            }
             for (uint32_t k = 2; k < I.wc; ++k) {
                 const uint32_t id = w[k];
-                if (!rayTminKnown && isF32(id)) { rayTminId = id; rayTminKnown = true; continue; }
+                if (!rayTminKnown && isF32(id) && id != rayTmaxId) { rayTminId = id; rayTminKnown = true; continue; }
                 if (!rayFlagsKnown && isI32(id)) { rayFlagsId = id; rayFlagsKnown = true; }
             }
             for (uint32_t k = 2; k + 2 < I.wc; ++k) {
@@ -5442,6 +5465,15 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                 }
             }
             const int kind = kindForOp(I.op, missMode);
+            // kind 12: the ray's own tMax - the distance a miss reports.
+            if (kind == 12) {
+                auto fw4 = tt.floatWidth.find(resultType);
+                if (fw4 != tt.floatWidth.end() && fw4->second == 32) {
+                    if (rayTmaxKnown && rayTmaxId) { replValue[resultId] = rayTmaxId; continue; }
+                    const uint32_t cv = constFor(resultType, 12);   // the ini distance
+                    if (cv) { replValue[resultId] = cv; continue; }
+                }
+            }
             // kind 8/10: the module's own tMin and flags, forwarded as they are.
             if ((kind == 8 && rayTminKnown) || (kind == 10 && rayFlagsKnown)) {
                 const uint32_t src = (kind == 8) ? rayTminId : rayFlagsId;
@@ -9456,13 +9488,15 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
             // a run could look like it tested the new behaviour when it did not.
             const char* answer =
                 (g_spvCfg.rayMissMode == 0)
-                    ? "NOTHING HIT (type=0, T=0, no barycentrics): an invented intersection is an object reported in front of the light, which measured as a 3/255 tarp beside a lit wall"
+                    ? "NOTHING HIT (type=0, T=the ray's own tMax, no barycentrics): a miss reports the far end of its range, never 0, which would mean 'a surface sits right here'"
                 : (g_spvCfg.rayMissMode == 1) ? "MISS (type=0, the sky/ambient path)"
                 : (g_spvCfg.rayMissMode == 2)
                     ? "OCCLUDED (type=triangle at T=0: an opaque surface blocks the ray at its own origin)"
                 : "SHADOW (type=triangle at T=-tMin: a real surface BEHIND the ray's start, so no occlusion test can succeed - nothing is shadowed)";
-            const float answerT = (g_spvCfg.rayMissMode == 0) ? 0.0f
-                                : (g_spvCfg.rayMissMode == 2) ? 0.0f : g_spvCfg.rayMissDistance;
+            // v44: a miss reports the far end of the ray's range, so the banner names the
+            // module's own tMax when it was found (the rewriter forwards it), and the ini
+            // distance otherwise.
+            const float answerT = (g_spvCfg.rayMissMode == 2) ? 0.0f : g_spvCfg.rayMissDistance;
             LogLine("SPIRV: ray reads answer %s, T=%.1f, normal=(0,0,1), barycentrics=(%.1f,%.1f,0) - tMin and the flags are the shader's OWN values, the initialiser operands are recognised by TYPE, and the direction is the ray's own when it can be named (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",
                 answer, answerT,
                 static_cast<double>(spvrw::kRayMissBary0), static_cast<double>(spvrw::kRayMissBary1),

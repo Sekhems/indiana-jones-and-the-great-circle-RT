@@ -485,7 +485,7 @@ def fixture_textured(mode=0):
         # shadowed and the image went black. The four answers must agree, and agreement is
         # what this asserts: type none, no front face, no opaque AABB, Proceed false.
         want = [
-            (hdist, 0x00000000, 'float'),   # T = 0
+            (hdist, 0x42C80000, 'float'),   # T = the ray's OWN tMax (100.0f): a miss reports the far end of its range
             (htype, 0, 'int'),              # IntersectionType = none  <- the one that blocks light
             (hfront, 0, 'boolfalse'),
             (proceed, 0, 'boolfalse'),
@@ -494,7 +494,7 @@ def fixture_textured(mode=0):
         # MISS: every intersection read says "nothing hit", so the shader takes its
         # sky/ambient path instead of looking up a material that is not there.
         want = [
-            (hdist, 0x00000000, 'float'),   # T = 0
+            (hdist, 0x42C80000, 'float'),   # T = the ray's OWN tMax (100.0f): a miss reports the far end of its range
             (htype, 0, 'int'),              # IntersectionType = none
             (hfront, 0, 'boolfalse'),       # no front face
             (proceed, 0, 'boolfalse'),
@@ -514,7 +514,7 @@ def fixture_textured(mode=0):
         # NOT the old mode 1: tMin and the flags stay the module's own values (kind 8/10),
         # so the shader's guards still hold, and only the INTERSECTION reads say "none".
         want = [
-            (hdist, 0x00000000, 'float'),   # T = 0
+            (hdist, 0x42C80000, 'float'),   # T = the ray's OWN tMax (100.0f): a miss reports the far end of its range
             (htype, 0, 'int'),              # no intersection
             (hfront, 0, 'boolfalse'),
             (proceed, 0, 'boolfalse'),
@@ -624,7 +624,8 @@ def fixture_shadow(mode=0):
     # Adaptive mode 0 on this shape must keep saying "no intersection": type 0, T 0.
     # It must ALSO forward the ray's own values truthfully - tMin and the flags describe
     # what the shader asked for, not what was found, so they are never invented.
-    return a.words(), [(shadowed[0], 0, 'int'), (shadowed[1], 0x00000000, 'float')]
+    # T is the ray's own tMax (100.0f), not 0: a miss reports the far end of its range.
+    return a.words(), [(shadowed[0], 0, 'int'), (shadowed[1], 0x42C80000, 'float')]
 
 
 def fixture_game_init(mode=0):
@@ -651,7 +652,7 @@ def fixture_game_init(mode=0):
     load_acc = a.id()
     one = a.id()          # the f32 1.0: this is tMin in the real module
     flags = a.id()        # the int 247: this is the FLAGS
-    c0, c1, c2, c3 = a.id(), a.id(), a.id(), a.id()
+    c0, c1, c2 = a.id(), a.id(), a.id()
     tmax = a.id()
     htype, hdist = a.id(), a.id()
 
@@ -674,21 +675,23 @@ def fixture_game_init(mode=0):
     a.inst(H, 43, [u32t, c0, 0])
     a.inst(H, 43, [f32, c1, 0x3F333333])
     a.inst(H, 43, [u32t, c2, 1])
-    a.inst(H, 43, [f32, c3, 0xBF333333])
-    a.inst(H, 43, [f32, tmax, 0x42C80000])
+    a.inst(H, 43, [f32, tmax, 0x42C80000])      # the 8th operand: a float, and it is tMax
 
     B = a.body
     a.inst(B, 54, [voidty, fnid, 0, fnty])
     a.inst(B, 248, [label])
     a.inst(B, 59, [rqty, var_rq, 7])
     # Eight operands, exactly as dumped: pointer, f32, int, then int/f32/int/f32.
-    a.inst(B, 4473, [var_rq, load_acc, one, flags, c0, c1, c2, c3])
+    a.inst(B, 4473, [var_rq, load_acc, one, flags, c0, c1, c2, tmax])
     a.inst(B, 4479, [u32t, htype, var_rq, c0])
     a.inst(B, 6018, [f32, hdist, var_rq, c0])
     a.inst(B, 56, [])
     # Adaptive mode answers a miss whatever the shape, so the two intersection reads are
     # zero. The flags are NOT tMax and the f32 1.0 is NOT a distance.
-    return a.words(), [(htype, 0, 'int'), (hdist, 0x00000000, 'float')]
+    # A miss reports the FAR END of the ray's range (its own tMax, 100.0f here), never 0:
+    # T = 0 means "a surface sits at the ray's start", i.e. total occlusion, which is what
+    # kept shadowed ground black while sunlit surfaces were already correct.
+    return a.words(), [(htype, 0, 'int'), (hdist, 0x42C80000, 'float')]
 
 
 def fixture_unsupported(mode=0):
