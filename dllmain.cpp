@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v39";
+    constexpr const char* kProxyVersion = "v40";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "RayMissMode is read for real (0..3): until v38 the parser kept only 0 and 1, so RayMissMode=2 from the ini became HIT and the last runs measured a mode they were not in. Mode 3 makes every ray-query read agree that nothing is there - type none, no front face, T 0 - because a shadow shader asks for the TYPE, and type=1 alone blocks a light";
+    constexpr const char* kProxyBuildNotes = "RayQueryCensus=N writes into the log what each rewritten shader asks a ray: how many queries it starts, whether it runs a Proceed loop, whether it branches on the intersection type and whether it compares the distance. That is the difference between a yes/no shadow test and a real trace, and every earlier attempt changed the answer without ever knowing which of the two it was answering";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2142,6 +2142,7 @@ namespace {
         int patchVersion = 1;   // rewrite SPIR-V 1.6 -> 1.5 (driver supports up to 1.5)
         int logAll = 0;         // log every shader, not just unusual ones
         int rewriteRayQuery = 1;   // strip ray queries from shaders (no-hit semantics) instead of denying them
+        int rqCensus = 0;          // log a census of the first N rewritten modules' ray use
         int dumpRewrite = 0;       // dump the first N rewritten shaders (input + output)
         int dumpRewriteFail = 3;   // dump first N shaders rejected by ray-query rewrite or FP16/INT16 lowering
         int useReplacements = 1;   // load replacement shaders from spv_replace\\spv_<hash>.spv
@@ -2474,6 +2475,7 @@ namespace {
         }
         g_spvCfg.verboseResourceK = rd(L"VerboseResourceK", 0);
         g_spvCfg.rewriteRayQuery = rd(L"RewriteRayQuery", 1);
+        g_spvCfg.rqCensus = rd(L"RayQueryCensus", 0);
         g_spvCfg.dumpRewrite = rd(L"DumpRewrite", 0);
         g_spvCfg.dumpRewriteFail = rd(L"DumpRewriteFail", 3);
         InterlockedExchange(&g_logVerbose, rd(L"Verbose", 0));
@@ -8420,6 +8422,54 @@ if (si.rewritten) return std::string();
         return ok;
     }
 
+    // Which ray-query opcodes a module reads, how many queries it initialises, and whether
+    // it compares the intersection type. This is the fact that decides what the answer
+    // should be, and it was never in the log:
+    //
+    //   * ONE OpRayQueryInitializeKHR per invocation + a read of IntervalType that feeds a
+    //     branch is a SHADOW query: it asks "is anything between me and the light". Its
+    //     answer is not a distance, it is yes/no, and type=1 is "blocked".
+    //   * several initialisers with Proceed loops and GetIntersectionT comparisons is a
+    //     TRACE: it wants the nearest hit and its distance.
+    //
+    // A module can be both, so the counts are printed per module rather than summarised.
+    void LogRayQueryCensus(long n, uint32_t model, uint64_t hash, const uint32_t* w, size_t nWords) {
+        int inits = 0, proceeds = 0, types = 0, dists = 0, baries = 0, fronts = 0, dirs = 0, orgs = 0, mats = 0;
+        int branchesOnType = 0, comparesT = 0;
+        uint32_t lastTypeId = 0, lastDistId = 0;
+        for (size_t i = 5; i + 1 < nWords;) {
+            const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+            if (wc == 0 || i + wc > nWords) break;
+            if (op == 4473) ++inits;
+            else if (op == 4477) ++proceeds;
+            else if (op == 4479) { ++types; lastTypeId = w[i + 2]; }
+            else if (op == 6018) { ++dists; lastDistId = w[i + 2]; }
+            else if (op == 6024) ++baries;
+            else if (op == 6025) ++fronts;
+            else if (op == 6027 || op == 6029) ++dirs;
+            else if (op == 6028 || op == 6030) ++orgs;
+            else if (op == 6031 || op == 6032) ++mats;
+            // A shader that BRANCHES on the intersection type is a shadow test; one that
+            // compares the distance is a trace. Looking for the value being used by an
+            // instruction that consumes two ids and produces a condition is enough of a
+            // signal here: the exact dataflow is the shader compiler's job, not this log's.
+            else if (op == 250 /*OpBranchConditional*/ && wc >= 4 &&
+                     (w[i + 1] == lastTypeId || w[i + 3] == lastTypeId)) ++branchesOnType;
+            else if ((op == 177 /*OpFOrdLessThan*/ || op == 184 /*OpFOrdLessThanEqual*/) &&
+                     wc >= 3 && lastDistId && (w[i + 3] == lastDistId || w[i + 4] == lastDistId)) ++comparesT;
+            i += wc;
+        }
+        const char* shape = (inits == 1 && proceeds == 0)
+            ? "SINGLE QUERY, no traversal loop -> a yes/no occlusion test (a shadow query); distance is not compared"
+            : (proceeds > 0 ? "TRAVERSAL LOOP (Proceed) -> a real trace over candidates"
+                            : "several queries, no loop -> several independent yes/no tests");
+        LogLine("SPIRV RQ CENSUS #%ld hash=%016llX model=%u (%s): init=%d proceed=%d type=%d dist=%d bary=%d front=%d dir=%d org=%d matrix=%d | branches-on-type=%d compares-distance=%d | %s",
+            n, (unsigned long long)hash, model,
+            model == 0 ? "vertex" : model == 4 ? "fragment" : model == 5 ? "compute" : "other",
+            inits, proceeds, types, dists, baries, fronts, dirs, orgs, mats,
+            branchesOnType, comparesT, shape);
+    }
+
     void DumpSpirv(const char* tag, long idx, const uint32_t* code, size_t bytes) {
         wchar_t path[2048]{};
         GetLogPath(path, sizeof(path) / sizeof(path[0]));
@@ -9314,6 +9364,20 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
                             "'other' in the summary (0 = vertex, 4 = fragment, 5 = compute)", si.model);
                 }
                 if (k <= 5 || k % 100 == 0) LogLine("SPIRV: ray-query shader #%ld rewritten (%zu -> %zu words), total rewritten=%ld", n, nWords, rewritten.size(), (long)k);
+                // ---- what this shader actually DOES with its rays -------------------
+                // Rewriting the answers and hoping is what the last six runs did. What was
+                // never measured is the shape of the use: which ray-query opcodes a module
+                // reads, whether it runs ONE query per invocation (and therefore tests
+                // nothing about distance - the shadow is simply "blocked or not"), and
+                // whether it tests the intersection type, which is the read that decides
+                // whether a light is blocked. That census goes in the log, so the next
+                // decision is made from the game's shaders instead of from a guess.
+                if (g_spvCfg.rqCensus > 0) {
+                    static volatile LONG censusDone = 0;
+                    if (InterlockedIncrement(&censusDone) <= g_spvCfg.rqCensus) {
+                        LogRayQueryCensus(n, si.model, originalHash, code, nWords);
+                    }
+                }
                 if (k <= g_spvCfg.dumpRewrite) {
                     // The name carries model and hash: with DumpRewrite=189 the folder holds
                     // every rewritten module, and a file that cannot be matched back to the
