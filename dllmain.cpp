@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v34";
+    constexpr const char* kProxyVersion = "v35";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "A ray object<->world transform now answers the IDENTITY matrix instead of the zero matrix. A zero matrix is legal SPIR-V and degenerate: OpRayQueryGetWorldToObjectKHR / GetObjectToWorldKHR transformed every light direction into (0,0,0), so a shadowed surface had no diffuse term left and read as a black cut-out while the sunlit side still lit. This is the first change that alters the numbers a lighting shader receives, not just the log";
+    constexpr const char* kProxyBuildNotes = "There is now a count of how often a rewritten shader asked for an object<->world transform and got the IDENTITY matrix (v34 answered identity; before that these were the zero matrix, which turns every vector into zero - the reason a shaded surface lost its light while the sunlit side kept it). A zero count means this whole line of reasoning cannot explain the picture, and the summary says so instead of leaving it to guesswork. A zero matrix is legal SPIR-V and degenerate: OpRayQueryGetWorldToObjectKHR / GetObjectToWorldKHR transformed every light direction into (0,0,0), so a shadowed surface had no diffuse term left and read as a black cut-out while the sunlit side still lit. This is the first change that alters the numbers a lighting shader receives, not just the log";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -5170,7 +5170,9 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // built here; these never reach this function.
             case 6027: case 6028: case 6029: case 6030: return 0;
             // Object<->world transforms: the identity, NOT a zero matrix. See constFor.
-            case 6031: case 6032: return 6;
+            case 6031: case 6032:
+                InterlockedIncrement(&g_lightRqMatrices);
+                return 6;
             default: return 0;
             }
         };
@@ -5816,6 +5818,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
     // a reader immediately whether the darkness is "rewritten to nothing" or "nothing
     // to rewrite with".
     volatile LONG g_lightRqShaders = 0, g_lightRqRewritten = 0, g_lightRqWithheld = 0;
+    // How often a rewritten module asked for an object<->world transform and got the
+    // identity instead of the zero matrix (v34). Zero here means the change cannot
+    // explain any difference in the picture, and that is worth knowing before reading
+    // a screenshot.
+    volatile LONG g_lightRqMatrices = 0;
     // Why a lookup missed: no module of this stage is even close (expected - the folder
     // holds a handful of files, the game compiles hundreds), or a plausible candidate
     // was rejected by the thresholds (actionable).
@@ -6431,10 +6438,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
     void LogReplacementSummary() { spvrw::LogReplacementSummary(); }
     // Read-only view of the light counters, so the one-screen summary (which lives in
     // this namespace) can print them without reaching into spvrw's internals.
-    void GetLightCounters(long& rqSeen, long& rqRewritten, long& withheld) {
+    void GetLightCounters(long& rqSeen, long& rqRewritten, long& withheld, long& matrices) {
         rqSeen = spvrw::g_lightRqShaders;
         rqRewritten = spvrw::g_lightRqRewritten;
         withheld = spvrw::g_lightRqWithheld;
+        matrices = spvrw::g_lightRqMatrices;
     }
 
     // =======================================================================
@@ -7008,8 +7016,8 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         LogLine("PROXY SUMMARY: ray tracing : %s",
             g_rtSpoof ? "virtual - the game cannot build RT modules on this adapter"
                       : "native - the driver handles ray tracing, the proxy does not touch those modules");
-        long rqSeen = 0, rqRewritten = 0, withheld = 0;
-        GetLightCounters(rqSeen, rqRewritten, withheld);
+        long rqSeen = 0, rqRewritten = 0, withheld = 0, matrices = 0;
+        GetLightCounters(rqSeen, rqRewritten, withheld, matrices);
         long compiled = 0, replaced = 0, vSeen = 0, vHit = 0, fSeen = 0, fHit = 0, cSeen = 0, cHit = 0;
         spvrw::GetSummaryCounters(compiled, replaced, vSeen, vHit, fSeen, fHit, cSeen, cHit);
         LogLine("PROXY SUMMARY: shaders     : %ld compiled by the game, %ld replaced from spv_replace", compiled, replaced);
@@ -7018,6 +7026,14 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                 vSeen, vHit, fSeen, fHit, cSeen, cHit);
         LogLine("PROXY SUMMARY: light       : %ld module(s) touch ray tracing, %ld rewritten to 'no hit', %ld withheld from the driver",
             rqSeen, rqRewritten, withheld);
+        // The one line that says whether v34 can explain the picture at all. A zero here
+        // means no rewritten module ever asked for an object<->world transform, so the
+        // identity-matrix answer changed nothing and the darkness has another cause.
+        if (rqRewritten)
+            LogLine("PROXY SUMMARY: light       : %ld object<->world transform read(s) answered with the IDENTITY matrix "
+                "(v34; before it they were the zero matrix) - %s",
+                matrices, matrices ? "this change reaches the lighting maths"
+                                   : "no rewritten shader asked for a transform, so v34 cannot have changed the picture");
         LogSoftwareRtReadiness();
         LogLine("PROXY SUMMARY: crashes     : %ld driver crash(es) caught, %ld allocation failure(s)",
             (long)g_driverCrashCount, (long)g_vkAllocFail);

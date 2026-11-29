@@ -30,6 +30,7 @@ build has build_proxy.ps1. Run:
     python3 tools/spv_rq_test.py
 """
 
+import os
 import pathlib
 import re
 import shutil
@@ -107,7 +108,14 @@ struct SpvOpDesc { uint16_t op; const char* kinds; };
 // the configured value really reaches the emitted constants.
 struct SpvConfigStub { float rayMissDistance; int rayMissMode; };
 static SpvConfigStub g_spvCfg = { 1000.0f, 0 };
+// The rewrite counts how often a module asked for an object<->world transform (v34);
+// that counter is a Windows interlocked global in dllmain.cpp, so the harness supplies
+// a portable stand-in with the same name.
+#ifndef _MSC_VER
+static inline long InterlockedIncrement(volatile long* p) { return __sync_add_and_fetch(p, 1); }
+#endif
 namespace spvrw {
+volatile long g_lightRqMatrices = 0;
 '''
     footer = r'''
 } // namespace spvrw
@@ -269,7 +277,20 @@ int main(int argc, char** argv) {
     const int modeArg = Verbose ? 5 : 4;
     if (argc > modeArg) g_spvCfg.rayMissMode = atoi(argv[modeArg]);
     std::vector<uint32_t> out;
+    // The transform counter is what tells the user whether v34 can explain their picture
+    // at all, so a fixture that reads a transform must move it. A counter wired to the
+    // wrong opcode would print a confident zero and send the next run hunting for the
+    // wrong cause - exactly the kind of "the tool answered nothing" that already cost a
+    // round with BlankShader.
+    const long matricesBefore = spvrw::g_lightRqMatrices;
     if (!Run(inPath, out)) return 1;
+    if (getenv("WANT_MATRIX_COUNT")) {
+        const long moved = spvrw::g_lightRqMatrices - matricesBefore;
+        Expect(moved == atol(getenv("WANT_MATRIX_COUNT")),
+               moved ? "the transform counter counted the reads" : "the transform counter stayed at zero");
+        if (moved != atol(getenv("WANT_MATRIX_COUNT")))
+            printf("  transform answers counted: %ld, expected %s\n", moved, getenv("WANT_MATRIX_COUNT"));
+    }
     printf("rewrite ok: %zu words\n", out.size());
     Report(out);
 
@@ -570,6 +591,21 @@ def fixture_unsupported(mode=0):
     return a.words(), [(proceed, 0, 'boolfalse'), (mat, 0, 'matident')]
 
 
+# Per-fixture expectation: how many object<->world transform reads must be counted.
+# A fixture that asks for no transform has to leave the counter at zero, which is the
+# same statement the summary line makes about a real run - so a mis-wired counter fails
+# here instead of printing a confident "v34 changed nothing" on the user's machine.
+FIXTURE_MATRIX_READS = {
+    'traversal loop (HIT)': 0,
+    'RayMissDistance=3': 0,
+    'traversal loop (MISS)': 0,
+    'traversal loop (OCCLUDED)': 0,
+    'ray direction': 0,
+    'occluded world direction = the ray own direction': 0,
+    'types without a constant': 1,
+}
+
+
 def write_module(path, words):
     path.write_bytes(struct.pack('<%dI' % len(words), *words))
 
@@ -616,7 +652,9 @@ def main():
             # Harness takes the module path; copy it next to the exe input name.
             cmd = [str(exe), str(mod), str(want_path), repr(distance if distance is not None else 1000.0)]
             cmd.append(str(mode))
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            env = dict(os.environ)
+            env['WANT_MATRIX_COUNT'] = str(FIXTURE_MATRIX_READS[name])
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
             sys.stdout.write(proc.stdout)
             if proc.returncode != 0:
                 failures += 1
