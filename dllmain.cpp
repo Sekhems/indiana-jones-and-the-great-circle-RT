@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v35b";
+    constexpr const char* kProxyVersion = "v36";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "There is now a count of how often a rewritten shader asked for an object<->world transform and got the IDENTITY matrix (v34 answered identity; before that these were the zero matrix, which turns every vector into zero - the reason a shaded surface lost its light while the sunlit side kept it). A zero count means this whole line of reasoning cannot explain the picture, and the summary says so instead of leaving it to guesswork. A zero matrix is legal SPIR-V and degenerate: OpRayQueryGetWorldToObjectKHR / GetObjectToWorldKHR transformed every light direction into (0,0,0), so a shadowed surface had no diffuse term left and read as a black cut-out while the sunlit side still lit. This is the first change that alters the numbers a lighting shader receives, not just the log";
+    constexpr const char* kProxyBuildNotes = "The rewritten ray-query modules are now counted by stage (fragment = draws a surface, compute = fills a buffer a later pass reads) and can be dumped under a name that carries the stage and the hash, because DumpRewrite=189 over 189 modules is only useful if each file says which shader it is";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2609,6 +2609,11 @@ namespace spvrw {
     // down there next to its siblings is how the v35 build failed with "undeclared
     // identifier" while every offline check passed.
     volatile LONG g_lightRqMatrices = 0;
+    // Rewritten modules split by stage. "189 rewritten" said nothing about whether the
+    // ray queries that darken the picture are the ones that DRAW a surface (fragment) or
+    // the ones that FILL a light/shadow buffer a later pass reads (compute). The two
+    // fail in completely different ways, so the summary has to say which it is.
+    volatile LONG g_lightRqRewrittenFragment = 0, g_lightRqRewrittenCompute = 0;
 // generated from spirv.core.grammar.json
 struct SpvOpDesc { uint16_t op; const char* kinds; };
 static const SpvOpDesc kSpvOps[] = {
@@ -6441,11 +6446,14 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
     void LogReplacementSummary() { spvrw::LogReplacementSummary(); }
     // Read-only view of the light counters, so the one-screen summary (which lives in
     // this namespace) can print them without reaching into spvrw's internals.
-    void GetLightCounters(long& rqSeen, long& rqRewritten, long& withheld, long& matrices) {
+    void GetLightCounters(long& rqSeen, long& rqRewritten, long& withheld, long& matrices,
+                          long& rqFrag, long& rqComp) {
         rqSeen = spvrw::g_lightRqShaders;
         rqRewritten = spvrw::g_lightRqRewritten;
         withheld = spvrw::g_lightRqWithheld;
         matrices = spvrw::g_lightRqMatrices;
+        rqFrag = spvrw::g_lightRqRewrittenFragment;
+        rqComp = spvrw::g_lightRqRewrittenCompute;
     }
 
     // =======================================================================
@@ -7019,8 +7027,8 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         LogLine("PROXY SUMMARY: ray tracing : %s",
             g_rtSpoof ? "virtual - the game cannot build RT modules on this adapter"
                       : "native - the driver handles ray tracing, the proxy does not touch those modules");
-        long rqSeen = 0, rqRewritten = 0, withheld = 0, matrices = 0;
-        GetLightCounters(rqSeen, rqRewritten, withheld, matrices);
+        long rqSeen = 0, rqRewritten = 0, withheld = 0, matrices = 0, rqFrag = 0, rqComp = 0;
+        GetLightCounters(rqSeen, rqRewritten, withheld, matrices, rqFrag, rqComp);
         long compiled = 0, replaced = 0, vSeen = 0, vHit = 0, fSeen = 0, fHit = 0, cSeen = 0, cHit = 0;
         spvrw::GetSummaryCounters(compiled, replaced, vSeen, vHit, fSeen, fHit, cSeen, cHit);
         LogLine("PROXY SUMMARY: shaders     : %ld compiled by the game, %ld replaced from spv_replace", compiled, replaced);
@@ -7032,6 +7040,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // The one line that says whether v34 can explain the picture at all. A zero here
         // means no rewritten module ever asked for an object<->world transform, so the
         // identity-matrix answer changed nothing and the darkness has another cause.
+        if (rqRewritten)
+            LogLine("PROXY SUMMARY: light       : %ld rewritten module(s) are fragment (they draw a surface) / %ld are "
+                "compute (they fill a buffer a later pass reads) - darkness that follows the camera and fades with "
+                "distance is a screen-space/compute term, darkness fixed to a surface is a fragment term",
+                rqFrag, rqComp);
         if (rqRewritten)
             LogLine("PROXY SUMMARY: light       : %ld object<->world transform read(s) answered with the IDENTITY matrix "
                 "(v34; before it they were the zero matrix) - %s",
@@ -9232,10 +9245,22 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
                 }
                 const LONG k = InterlockedIncrement(&rwOk);
                 InterlockedIncrement(&spvrw::g_lightRqRewritten);
+                if (si.model == 4) InterlockedIncrement(&spvrw::g_lightRqRewrittenFragment);
+                else if (si.model == 5) InterlockedIncrement(&spvrw::g_lightRqRewrittenCompute);
                 if (k <= 5 || k % 100 == 0) LogLine("SPIRV: ray-query shader #%ld rewritten (%zu -> %zu words), total rewritten=%ld", n, nWords, rewritten.size(), (long)k);
                 if (k <= g_spvCfg.dumpRewrite) {
-                    DumpSpirv("rq_in", n, code, nWords * sizeof(uint32_t));
-                    DumpSpirv("rq_out", n, rewritten.data(), rewritten.size() * 4);
+                    // The name carries model and hash: with DumpRewrite=189 the folder holds
+                    // every rewritten module, and a file that cannot be matched back to the
+                    // shader it came from is not evidence of anything. model 4 = fragment
+                    // (what draws pixels), 5 = compute (what fills the shadow/GI buffers
+                    // the fragment pass reads).
+                    char tag[48];
+                    _snprintf_s(tag, sizeof(tag), _TRUNCATE, "rq_in_m%d_%016llX", si.model,
+                        (unsigned long long)originalHash);
+                    DumpSpirv(tag, n, code, nWords * sizeof(uint32_t));
+                    _snprintf_s(tag, sizeof(tag), _TRUNCATE, "rq_out_m%d_%016llX", si.model,
+                        (unsigned long long)originalHash);
+                    DumpSpirv(tag, n, rewritten.data(), rewritten.size() * 4);
                 }
             }
         } else {
