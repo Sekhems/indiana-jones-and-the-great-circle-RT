@@ -319,6 +319,20 @@ try {
         else { Write-Host 'python not found - skipping tools\check_namespace_scope.py' -ForegroundColor DarkYellow }
     }
 
+    # 2a-2. Errors MSVC reports after a full parse: an edit that wrapped a string literal
+    #       across lines (C2001) and a block that uses a local declared further down
+    #       (C2065) both reached a real build. They are cheap to find mechanically.
+    $syntaxCheck = Join-Path $PSScriptRoot 'tools\check_syntax_basics.py'
+    if (Test-Path $syntaxCheck) {
+        $py0 = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $py0) { $py0 = Get-Command py -ErrorAction SilentlyContinue }
+        if ($py0) {
+            & $py0.Source $syntaxCheck
+            if ($LASTEXITCODE -ne 0) { throw "dllmain.cpp failed the syntax basics check (see the lines above)." }
+        }
+        else { Write-Host 'python not found - skipping tools\check_syntax_basics.py' -ForegroundColor DarkYellow }
+    }
+
     # 2b. The two hand-written SPIR-V modules behind BlankShader. A bad word in one of
     #     those hex lists compiles cleanly in C++ and then fails in the driver at shader
     #     creation, where it looks like "the marked shader made no difference". Checked

@@ -8893,11 +8893,14 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
         // module: OpEntryPoint's first operand. It is a header-scope instruction. The same
         // walk answers the rt rule: OpCapability RayQueryKHR means the module's rays are
         // the ones the rewrite is answering.
+        // originalBytes is the only size this early; nWords is not declared until after
+        // this block, so the walk must not reach for it.
+        const size_t headerWords = originalBytes / sizeof(uint32_t);
         uint32_t model = 0xFFFFFFFFu;
         bool usesRayQuery = false;
-        for (size_t j = 5; j + 1 < nWords;) {
+        for (size_t j = 5; j + 1 < headerWords;) {
             const uint32_t wc = originalCode[j] >> 16, op = originalCode[j] & 0xFFFFu;
-            if (wc == 0 || j + wc > nWords) break;
+            if (wc == 0 || j + wc > headerWords) break;
             if (op == 15 /*OpEntryPoint*/ && wc >= 2 && model == 0xFFFFFFFFu) model = originalCode[j + 1];
             else if (op == 17 /*OpCapability*/ && wc >= 2 && originalCode[j + 1] == 4472 /*RayQueryKHR*/) usesRayQuery = true;
             j += wc;
@@ -9041,14 +9044,20 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
         // build - and v23's zeroed directions were invisible for exactly that reason.
         // Printed once, and only when a rewrite really happens.
         static volatile LONG rqBannerDone = 0;
-        if (InterlockedExchange(&rqBannerDone, 1) == 0)
+        if (InterlockedExchange(&rqBannerDone, 1) == 0) {
+            // One line, one string, one set of arguments: the previous version wrapped a
+            // string literal across lines by accident and the build caught it.
+            const char* answer =
+                (g_spvCfg.rayMissMode == 1) ? "MISS (type=0, the sky/ambient path)"
+                : (g_spvCfg.rayMissMode == 2)
+                    ? "OCCLUDED (type=triangle at T=0: an opaque surface blocks the ray at its own origin, and a world ray direction read answers (0,0,1) - the surface's own normal)"
+                    : "HIT (type=triangle)";
+            const float answerT = (g_spvCfg.rayMissMode == 2) ? 0.0f : g_spvCfg.rayMissDistance;
             LogLine("SPIRV: ray reads answer %s, T=%.1f, normal=(0,0,1), barycentrics=(%.1f,%.1f,0) - the invented hit is the first vertex of an imaginary triangle, so every per-vertex lookup agrees with the normal it reports; direction/origin are the shader's own (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",
-                g_spvCfg.rayMissMode == 1 ? "MISS (type=0, the sky/ambient path)"
-                    : (g_spvCfg.rayMissMode == 2 ? "OCCLUDED (type=triangle at T=0, an opaque surface blocking the ray at its own origin - world ray direction answered as (0,0,1))"
-                                                 : "HIT (type=triangle)"),"
-                g_spvCfg.rayMissMode == 2 ? 0.0f : g_spvCfg.rayMissDistance,
+                answer, answerT,
                 static_cast<double>(spvrw::kRayMissBary0), static_cast<double>(spvrw::kRayMissBary1),
                 g_spvCfg.rayMissMode, g_spvCfg.rayMissDistance, g_spvCfg.brightness);
+        }
         if (spvrw::StripRayQuery(code, nWords, rewritten, err)) {
             // Preserve every non-RayQuery capability. StripRayQuery() is responsible for
             // removing only declarations made obsolete by the RayQuery rewrite.
