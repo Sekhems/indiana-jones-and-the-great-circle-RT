@@ -152,7 +152,7 @@ namespace {
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "v44: a miss now reports the ray\x27s OWN tMax as its distance. v43 correctly stopped inventing an intersection, but answered T = 0, and T = 0 means \x22a surface sits at the ray\x27s start\x22 - total occlusion - which is why shadowed ground, crates and people stayed pure black while sunlit surfaces were already right. The far end of the ray\x27s own range is what a real query reports when nothing is hit; when a module\x27s tMax cannot be named, the RAyMissDistance value is used instead of 0. Operands continue to be read by TYPE, and the last scalar float of the initialiser is taken as tMax";
+    constexpr const char* kProxyBuildNotes = "v44: a miss now reports the ray\x27s OWN tMax as its distance. v43 correctly stopped inventing an intersection, but answered T = 0, and T = 0 means \"a surface sits at the ray\x27s start\" - total occlusion - which is why shadowed ground, crates and people stayed pure black while sunlit surfaces were already right. The far end of the ray\x27s own range is what a real query reports when nothing is hit; when a module\x27s tMax cannot be named, the RAyMissDistance value is used instead of 0. Operands continue to be read by TYPE, and the last scalar float of the initialiser is taken as tMax";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared

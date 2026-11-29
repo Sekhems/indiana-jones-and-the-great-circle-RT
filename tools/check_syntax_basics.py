@@ -242,6 +242,22 @@ def check_global_declaration_order(code_lines):
     return problems
 
 
+def check_hex_escapes(code):
+    """`\\x22` followed by a hex digit letter is a build error in MSVC (C7744).
+
+    A hex escape consumes as many hex digits as it can, so "\\x22a" is parsed as one
+    escape with three digits and lands outside the range of a char - the build stops on a
+    line that looks perfectly fine. The v44 build notes hit exactly this ("\\x22a surface"),
+    which is why every note string here uses \\" instead of \\x22 for a quote.
+    """
+    problems = []
+    for n, line in enumerate(code, 1):
+        for m in re.finditer(r'\\x([0-9a-fA-F]{2})([0-9a-fA-F])', line):
+            problems.append((n, 'escape sequence "\\x%s" is out of range: the hex escape '
+                                'swallows the next letter (use \\" for a quote)' % m.group(0)[2:]))
+    return problems
+
+
 def main() -> int:
     text = SOURCE.read_bytes().decode('utf-8')
     lines = [l.rstrip('\r') for l in text.split('\n')]
@@ -251,6 +267,9 @@ def main() -> int:
     problems += check_balance(code)
     problems += check_declaration_order(code)
     problems += check_global_declaration_order(code)
+    problems += check_hex_escapes(code)
+
+
     if problems:
         seen = set()
         for n, msg in sorted(problems):
