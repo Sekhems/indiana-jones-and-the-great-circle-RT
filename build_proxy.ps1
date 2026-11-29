@@ -73,6 +73,10 @@ $localExports = @(
     'vkGetImageMemoryRequirements',
     'vkGetImageMemoryRequirements2',
     'vkAllocateMemory',
+    # v28: the proxy tracks every live allocation for the out-of-memory report, and it
+    # must save the pipeline cache before the game destroys the device
+    'vkFreeMemory',
+    'vkDestroyDevice',
     'vkBindImageMemory',
     'vkBindImageMemory2',
     'vkCreateBuffer',

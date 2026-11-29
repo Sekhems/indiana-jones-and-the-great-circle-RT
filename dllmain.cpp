@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v27";
+    constexpr const char* kProxyVersion = "v28";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "out-of-memory reports name the heap, the failing request size and the proxy call in flight, so a 6 GB card can tell 'no room left' from 'one resource too big'";
+    constexpr const char* kProxyBuildNotes = "pipelines are cached on disk (the game never created a cache itself), the compile lock can release itself once the driver proves stable, and an out-of-memory report now says how full the heap was and what this process had allocated";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2150,7 +2150,10 @@ namespace {
         int dumpSamples = 0;       // dump N working compute shaders of two kinds (for comparison with crashing ones)
         int dumpLookupInput = 0;   // dump the first N modules the game hands over, to compare offline with spv_replace
         int verboseResourceK = 0;  // resource-bind heartbeat every N thousand bindings (0 = silent)
-        int serializeCompile = 1; // one thread at a time inside driver shader/pipeline compilation
+        int serializeCompile = 1; // 0 = never serialize, 1 = always, 2 = adaptive (lock until the driver proves stable)
+        // 0 = the game keeps its own (null) cache, 1 = the proxy compiles into its own cache
+        // but never reads a file, 2 = the cache is also saved next to the dll and reused.
+        int pipelineCacheMode = 2;
         int promoteFloat16 = 0;   // старый промоутер - ВЫКЛ (ломает layout буферов)
         int lowerFp16 = 0;        // ВЫКЛ: заменяем на комбинированный проход
         int lowerFp16AndInt16 = 1; // новый: fp16 + int16 ALU -> 32 бит
@@ -2163,6 +2166,11 @@ namespace {
     };
     SpvConfig g_spvCfg;
     volatile LONG g_spvCfgLoaded = 0;
+    // v28: accessors for the cache/serialization code, which lives in a namespace that
+    // was closed before this struct existed.
+    int SerializeCompileMode() { return g_spvCfg.serializeCompile; }
+    bool PipelineCacheWanted() { return g_spvCfg.pipelineCacheMode > 0; }
+    bool PipelineCacheWantFile() { return g_spvCfg.pipelineCacheMode > 1; }
 
     bool IsActiveComputeDumpHash(uint64_t hash) {
         for (int i = 0; i < g_spvCfg.nDumpActiveComputeHashes; ++i)
@@ -2355,6 +2363,9 @@ namespace {
         g_spvCfg.patchVersion   = rd(L"PatchVersion", 1);
         g_spvCfg.logAll         = rd(L"LogAll", 0);
         g_spvCfg.serializeCompile = rd(L"SerializeCompile", 1);
+        if (g_spvCfg.serializeCompile < 0 || g_spvCfg.serializeCompile > 2) g_spvCfg.serializeCompile = 1;
+        g_spvCfg.pipelineCacheMode = rd(L"PipelineCache", 2);
+        if (g_spvCfg.pipelineCacheMode < 0 || g_spvCfg.pipelineCacheMode > 2) g_spvCfg.pipelineCacheMode = 2;
         g_spvCfg.keepCode = rd(L"KeepShaderCode", 1);
         g_spvCfg.traceReplacementShaders = rd(L"TraceReplacementShaders", 0);
         g_spvCfg.followHardwareCaps = rd(L"FollowHardwareCaps", 1);
@@ -2452,6 +2463,11 @@ namespace {
             path, g_spvCfg.denyFloat16, g_spvCfg.denyInt16, g_spvCfg.denyDotProduct,
             g_spvCfg.denyRayTracing, g_spvCfg.rewriteRayQuery, g_spvCfg.denyMesh, g_spvCfg.patchVersion, g_spvCfg.logAll,
             g_spvCfg.serializeCompile, g_spvCfg.catchDriverCrash, g_spvCfg.nDenyComputeAll, g_spvCfg.brightness);
+        LogLine("SPIRV: SerializeCompile=%d (%s) PipelineCache=%d (%s)", g_spvCfg.serializeCompile,
+            g_spvCfg.serializeCompile == 0 ? "off" : (g_spvCfg.serializeCompile == 1 ? "one compilation at a time" : "adaptive - released after a stable run"),
+            g_spvCfg.pipelineCacheMode,
+            g_spvCfg.pipelineCacheMode == 0 ? "off - the game's null cache is passed through"
+                : (g_spvCfg.pipelineCacheMode == 1 ? "memory only" : "saved next to the dll and reused"));
         // DumpLookupInput was not printed anywhere, so "I set it and nothing happened" was
         // impossible to diagnose from the log. It is a diagnostic switch: say its value.
         if (g_spvCfg.dumpLookupInput != 0)
@@ -6193,6 +6209,519 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         withheld = spvrw::g_lightRqWithheld;
     }
 
+    // =======================================================================
+    // v28: on-disk pipeline cache, memory ledger, adaptive serialization
+    // =======================================================================
+    // WHY THE CACHE. The game passes VK_NULL_HANDLE to every pipeline creation and
+    // never calls vkCreatePipelineCache at all: a real log (GTX 1660 Ti, 57 s of
+    // loading) shows 1659 pipeline compilations and zero cache objects. The driver
+    // therefore compiles everything from scratch on every launch. The proxy can own
+    // that cache itself - a VkPipelineCache is only ever handed back to the device it
+    // was created on, so the game never sees a difference.
+    //
+    // The file carries its own header (magic, format version, vendor/device id, CRC32).
+    // A truncated file, a file from another GPU or a stale one is ignored instead of
+    // being fed to a driver that may trust it blindly. If the driver crashes while a
+    // pipeline is compiled with the cache, the cache is dropped for the rest of the
+    // session and the file is disabled - a fast load is never worth a crash loop.
+    struct DiskCacheSlot {
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        bool tried = false;          // creation already attempted for this device
+        bool banned = false;         // crashed with it - not again this session
+        bool deviceAlive = true;     // cleared when the game destroys the VkDevice
+        unsigned batches = 0;        // pipeline batches compiled with it
+        unsigned long long lastSave = 0;
+    };
+    SRWLOCK g_diskCacheLock = SRWLOCK_INIT;
+    std::map<VkDevice, DiskCacheSlot> g_diskCaches;
+    constexpr uint32_t kDiskCacheMagic = 0x50434B56u;   // "VKCP"
+    constexpr uint32_t kDiskCacheVersion = 2;
+    volatile LONG g_diskCacheSaves = 0;
+    volatile LONG g_diskCacheLoads = 0;
+    volatile LONG g_diskCacheBanned = 0;
+
+    inline uint32_t Crc32Bytes(const unsigned char* data, size_t n) noexcept {
+        uint32_t crc = 0xFFFFFFFFu;
+        for (size_t i = 0; i < n; ++i) {
+            crc ^= data[i];
+            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+        return ~crc;
+    }
+
+    // <folder of the dll>\VulkanProxy_pipeline_cache.bin
+    inline void DiskCachePath(wchar_t* out, size_t cap, const wchar_t* leaf) noexcept {
+        if (!out || cap == 0) return;
+        out[0] = L'\0';
+        GetLogPath(out, cap);
+        wchar_t* slash = wcsrchr(out, L'\\');
+        if (!slash) { wcscpy_s(out, cap, leaf); return; }
+        const size_t off = static_cast<size_t>(slash - out) + 1;
+        if (off + wcslen(leaf) + 1 > cap) { wcscpy_s(out, cap, leaf); return; }
+        memcpy(out + off, leaf, (wcslen(leaf) + 1) * sizeof(wchar_t));
+    }
+
+    bool ReadWholeFile(const wchar_t* path, std::vector<unsigned char>& out) {
+        out.clear();
+        HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > (256ll << 20)) {
+            CloseHandle(f);
+            return false;
+        }
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD got = 0;
+        const bool ok = ReadFile(f, out.data(), static_cast<DWORD>(out.size()), &got, nullptr) != 0 &&
+            static_cast<size_t>(got) == out.size();
+        CloseHandle(f);
+        if (!ok) out.clear();
+        return ok;
+    }
+
+    void WriteWholeFileAtomic(const wchar_t* path, const std::vector<unsigned char>& data) {
+        wchar_t tmp[2048]{};
+        _snwprintf_s(tmp, _countof(tmp), _TRUNCATE, L"%s.tmp", path);
+        HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+        DWORD wrote = 0;
+        const bool ok = data.empty() ||
+            (WriteFile(f, data.data(), static_cast<DWORD>(data.size()), &wrote, nullptr) != 0 &&
+                static_cast<size_t>(wrote) == data.size());
+        FlushFileBuffers(f);
+        CloseHandle(f);
+        if (!ok) { DeleteFileW(tmp); return; }
+        // A crash during loading must never leave a half-written cache behind, so the
+        // file is replaced in one step.
+        if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp);
+    }
+
+    // Which cache the driver must be given for this call. Returns VK_NULL_HANDLE when
+    // the feature is off, the device already failed, or the driver refused to create it.
+    VkPipelineCache DiskCacheFor(VkDevice device);
+    void NotePipelineBatch(VkDevice device, unsigned count);
+    void NotePipelineCacheTrim(VkDevice device);
+    void SaveDiskCacheFor(VkDevice device, const char* why);
+    void SaveAllDiskCaches(const char* why);
+    void DropDiskCacheFor(VkDevice device, const char* why);
+
+    // ---- memory ledger -----------------------------------------------------
+    // v27 could say how big the heap is, but not how much of it this process already
+    // holds. Without that number "out of memory" has two completely different meanings
+    // (the game really filled the card / one allocation is too big) and they have
+    // different fixes. The ledger follows every live VkDeviceMemory this process owns.
+    struct MemLedger {
+        SRWLOCK lock = SRWLOCK_INIT;
+        std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> live; // handle -> (bytes, type)
+        uint64_t perType[VK_MAX_MEMORY_TYPES] = {};
+        uint64_t total = 0;
+        LONG overflowed = 0;   // too many live allocations to track - say so, never guess
+    };
+    MemLedger g_memLedger;
+
+    inline void LedgerAdd(VkDeviceMemory handle, uint64_t bytes, uint32_t type) {
+        if (!handle || type >= VK_MAX_MEMORY_TYPES) return;
+        AcquireSRWLockExclusive(&g_memLedger.lock);
+        if (g_memLedger.live.size() < 200000) {
+            g_memLedger.live[static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle))] = { bytes, type };
+            g_memLedger.perType[type] += bytes;
+            g_memLedger.total += bytes;
+        } else {
+            if (!g_memLedger.overflowed) g_memLedger.overflowed = 1;
+        }
+        ReleaseSRWLockExclusive(&g_memLedger.lock);
+    }
+
+    inline void LedgerRemove(VkDeviceMemory handle) {
+        if (!handle) return;
+        AcquireSRWLockExclusive(&g_memLedger.lock);
+        auto it = g_memLedger.live.find(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle)));
+        if (it != g_memLedger.live.end()) {
+            g_memLedger.perType[it->second.second] -= it->second.first;
+            g_memLedger.total -= it->second.first;
+            g_memLedger.live.erase(it);
+        }
+        ReleaseSRWLockExclusive(&g_memLedger.lock);
+    }
+
+    // The five biggest single allocations that are alive right now, grouped by size:
+    // "3 x 64.0 MB" is a different story from "1 x 512.0 MB".
+    void LogLedgerTop(uint64_t* sizesOut, uint32_t* countsOut, uint32_t* typesOut,
+        int& found, uint64_t& total, uint64_t* perType, bool& overflowed) {
+        uint64_t sizes[64] = {}; uint32_t counts[64] = {}; uint32_t types[64] = {};
+        int n = 0;
+        AcquireSRWLockExclusive(&g_memLedger.lock);
+        total = g_memLedger.total;
+        overflowed = g_memLedger.overflowed != 0;
+        for (uint32_t t = 0; t < VK_MAX_MEMORY_TYPES; ++t) perType[t] = g_memLedger.perType[t];
+        for (const auto& kv : g_memLedger.live) {
+            const uint64_t sz = kv.second.first;
+            const uint32_t ty = kv.second.second;
+            int i = 0;
+            for (; i < n; ++i) if (sizes[i] == sz && types[i] == ty) break;
+            if (i < n) { if (counts[i] < 100000u) counts[i]++; continue; }
+            int last = 63;
+            if (n < 64) { sizes[n] = sz; counts[n] = 1; types[n] = ty; last = n; ++n; }
+            else if (sz > sizes[63]) { sizes[63] = sz; counts[63] = 1; types[63] = ty; }
+            else continue;
+            // keep the array sorted descending by size so the tail is the smallest
+            for (int k = last; k > 0; --k) {
+                if (sizes[k] > sizes[k - 1]) {
+                    std::swap(sizes[k], sizes[k - 1]);
+                    std::swap(counts[k], counts[k - 1]);
+                    std::swap(types[k], types[k - 1]);
+                } else break;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_memLedger.lock);
+        for (int i = 0; i < n && i < 5; ++i) {
+            sizesOut[i] = sizes[i]; countsOut[i] = counts[i]; typesOut[i] = types[i];
+        }
+        found = n < 5 ? n : 5;
+    }
+
+    // Read by SerializeCompileActive below. It is a function, not a bare extern variable,
+    // because the config lives in a DIFFERENT anonymous namespace: an extern here would
+    // name another object (MSVC C2065), and this helper is defined before the config.
+    int SerializeCompileMode();
+    bool PipelineCacheWanted();
+    bool PipelineCacheWantFile();
+    void ForgetDeviceForCache(VkDevice device);
+    bool AnyDiskCachePending();
+    void LogDiskCacheState();
+    // True when this exact handle is the proxy's own cache. Such a cache is safe to share
+    // between threads: the driver serializes access to a VkPipelineCache itself. The
+    // per-cache lock below exists for caches OWNED BY THE GAME, where taking it also
+    // protects the game from two threads compiling into the same game cache.
+    bool IsProxyOwnedCache(VkPipelineCache cache);
+
+    // ---- adaptive serialization --------------------------------------------
+    // SerializeCompile=1 puts one global lock around every driver shader/pipeline
+    // compile. It exists because an old AMDVLK becomes unstable under parallel
+    // compilations - but it costs real time on every GPU, including the ones with no
+    // such bug: a real log shows 8 threads creating pipelines while exactly one is
+    // inside the driver, and five 328 ms waits in which the driver spent 0 ms.
+    //
+    // SerializeCompile=2 keeps the lock only until the driver has survived a long run
+    // of compilations, then releases it; one caught crash puts it back immediately.
+    volatile LONG g_serializeOff = 0;      // 1 = adaptive mode has released the lock
+    volatile LONG g_serializeStreak = 0;   // successful compilations since the last crash
+    constexpr LONG kSerializeStreakNeeded = 300;
+
+    inline bool SerializeCompileActive() noexcept {
+        const int mode = SerializeCompileMode();
+        if (mode == 0) return false;
+        if (mode == 1) return true;
+        return InterlockedCompareExchange(&g_serializeOff, 0, 0) == 0;
+    }
+
+    inline void NoteCompileOutcome(bool driverCallOk) noexcept {
+        if (SerializeCompileMode() < 2) return;
+        if (!driverCallOk) {
+            InterlockedExchange(&g_serializeStreak, 0);
+            if (InterlockedExchange(&g_serializeOff, 0) == 1)
+                LogLine("SERIALIZE: a driver call crashed - back to one compilation at a time (SerializeCompile=2 is adaptive)");
+            return;
+        }
+        if (InterlockedIncrement(&g_serializeStreak) == kSerializeStreakNeeded &&
+            InterlockedExchange(&g_serializeOff, 1) == 0) {
+            LogLine("SERIALIZE: %ld compiled without a driver crash - releasing the global compile lock (SerializeCompile=2); "
+                "a crash re-enables it at once", (long)kSerializeStreakNeeded);
+        }
+    }
+
+    // ---- on-disk pipeline cache: implementation ---------------------------
+    // Exported to the anonymous namespace through these three free functions because
+    // LogProxySummary and DllMain are defined outside the namespace that owns the maps.
+    inline void DiskCacheIdentity(uint32_t& vendor, uint32_t& device) noexcept {
+        vendor = 0; device = 0;
+        VkPhysicalDevice pd = g_lastRtPhysicalDevice;
+        if (!pd) return;
+        auto realProps = RealExport<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties");
+        if (!realProps) return;
+        VkPhysicalDeviceProperties props{};
+        realProps(pd, &props);
+        vendor = props.vendorID;
+        device = props.deviceID;
+    }
+
+    // Create the proxy's own cache for this device, seeded from the file when it is
+    // valid and belongs to this GPU. Called on the first pipeline batch only.
+    VkPipelineCache DiskCacheFor(VkDevice device) {
+        if (!device) return VK_NULL_HANDLE;
+        if (!PipelineCacheWanted()) return VK_NULL_HANDLE;
+        bool needCreate = false;
+        {
+            AcquireSRWLockExclusive(&g_diskCacheLock);
+            DiskCacheSlot& slot = g_diskCaches[device];
+            if (slot.banned || slot.cache) { VkPipelineCache r = slot.cache; ReleaseSRWLockExclusive(&g_diskCacheLock); return r; }
+            if (slot.tried) { ReleaseSRWLockExclusive(&g_diskCacheLock); return VK_NULL_HANDLE; }
+            slot.tried = true;
+            needCreate = true;
+        }
+        if (!needCreate) return VK_NULL_HANDLE;
+
+        auto create = RealExport<PFN_vkCreatePipelineCache>("vkCreatePipelineCache");
+        if (!create) return VK_NULL_HANDLE;
+
+        std::vector<unsigned char> blob;
+        wchar_t path[2048]{};
+        DiskCachePath(path, _countof(path), L"VulkanProxy_pipeline_cache.bin");
+        uint32_t vendor = 0, dev = 0;
+        DiskCacheIdentity(vendor, dev);
+        const char* seedDesc = "none (first run on this GPU)";
+        if (PipelineCacheWantFile && ReadWholeFile(path, blob)) {
+            const size_t kHeader = 24;   // magic, format, vendor, device, size, crc
+            if (blob.size() <= kHeader) { blob.clear(); seedDesc = "file is too small - ignored"; }
+            else {
+                uint32_t h[5]{};
+                memcpy(h, blob.data(), 20);
+                const uint32_t crcStored = *reinterpret_cast<const uint32_t*>(blob.data() + 20);
+                const size_t payload = blob.size() - kHeader;
+                const uint32_t crc = Crc32Bytes(blob.data() + kHeader, payload);
+                if (h[0] != kDiskCacheMagic) { blob.clear(); seedDesc = "magic mismatch - ignored"; }
+                else if (h[1] != kDiskCacheVersion) { blob.clear(); seedDesc = "file was written by another proxy version - ignored"; }
+                else if (h[2] != vendor || h[3] != dev) { blob.clear(); seedDesc = "file belongs to another GPU - ignored"; }
+                else if (h[4] != payload || crcStored != crc) { blob.clear(); seedDesc = "file is truncated or corrupt - ignored"; }
+                else {
+                    blob.erase(blob.begin(), blob.begin() + kHeader);
+                    seedDesc = "reused from the previous run";
+                }
+            }
+        }
+        VkPipelineCacheCreateInfo ci{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+        if (!blob.empty()) {
+            ci.initialDataSize = blob.size();
+            ci.pInitialData = blob.data();
+        }
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        // A driver that rejects our cache must not be asked again in this run; the
+        // game keeps working exactly as before, only without the speed-up.
+        const VkResult r = create(device, &ci, nullptr, &cache);
+        AcquireSRWLockExclusive(&g_diskCacheLock);
+        DiskCacheSlot& slot = g_diskCaches[device];
+        if (r == VK_SUCCESS && cache) {
+            slot.cache = cache;
+            InterlockedIncrement(&g_diskCacheLoads);
+        } else {
+            slot.cache = VK_NULL_HANDLE;
+        }
+        ReleaseSRWLockExclusive(&g_diskCacheLock);
+        if (r == VK_SUCCESS && cache) {
+            LogLine("PIPELINE CACHE: the proxy now owns one (the game passes VK_NULL_HANDLE to every pipeline call): "
+                "%zu bytes, %s - compiled pipelines are saved when the game exits", blob.size(), seedDesc);
+        } else {
+            LogLine("PIPELINE CACHE: the driver refused to create one (result=%d) - pipelines are compiled from scratch as before", (int)r);
+        }
+        return cache;
+    }
+
+    // Count batches, save the file at milestones. Frequent enough that a game closed by
+    // the task manager (no clean exit, no DLL_PROCESS_DETACH) still keeps its cache,
+    // rare enough that the file is not rewritten 1600 times.
+    void NotePipelineBatch(VkDevice device, unsigned count) {
+        if (!device || !PipelineCacheWanted()) return;
+        unsigned batches = 0;
+        {
+            AcquireSRWLockExclusive(&g_diskCacheLock);
+            auto it = g_diskCaches.find(device);
+            if (it == g_diskCaches.end() || !it->second.cache || it->second.banned) {
+                ReleaseSRWLockExclusive(&g_diskCacheLock);
+                return;
+            }
+            batches = ++it->second.batches;
+            ReleaseSRWLockExclusive(&g_diskCacheLock);
+        }
+        // Every 200 batches: the file is a few MB and the writer refuses to run more than
+        // once per two seconds, so this costs nothing and a run that is killed by the task
+        // manager still keeps almost everything it compiled.
+        if (batches <= 200 || batches % 200 == 0)
+            SaveDiskCacheFor(device, "milestone");
+        NotePipelineCacheTrim(device);
+        (void)count;
+    }
+
+    bool SerializeDiskCache(VkDevice device, std::vector<unsigned char>& out) {
+        out.clear();
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        {
+            AcquireSRWLockExclusive(&g_diskCacheLock);
+            auto it = g_diskCaches.find(device);
+            if (it == g_diskCaches.end() || !it->second.cache || it->second.banned || !it->second.deviceAlive) {
+                ReleaseSRWLockExclusive(&g_diskCacheLock);
+                return false;
+            }
+            cache = it->second.cache;
+            ReleaseSRWLockExclusive(&g_diskCacheLock);
+        }
+        auto getData = RealExport<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
+        if (!getData || !cache) return false;
+        size_t size = 0;
+        if (getData(device, cache, &size, nullptr) != VK_SUCCESS || size < 32 || size > (200u << 20)) return false;
+        std::vector<unsigned char> payload(size);
+        size_t written = size;
+        if (getData(device, cache, &written, payload.data()) != VK_SUCCESS || written < 32) return false;
+        payload.resize(written);
+
+        uint32_t vendor = 0, dev = 0;
+        DiskCacheIdentity(vendor, dev);
+        uint32_t header[5] = { kDiskCacheMagic, kDiskCacheVersion, vendor, dev,
+            static_cast<uint32_t>(payload.size()) };
+        out.reserve(payload.size() + 24);
+        out.insert(out.end(), reinterpret_cast<unsigned char*>(header), reinterpret_cast<unsigned char*>(header) + 20);
+        const uint32_t crc = Crc32Bytes(payload.data(), payload.size());
+        out.insert(out.end(), reinterpret_cast<unsigned char*>(&crc), reinterpret_cast<unsigned char*>(&crc) + 4);
+        out.insert(out.end(), payload.begin(), payload.end());
+        return true;
+    }
+
+    void SaveDiskCacheFor(VkDevice device, const char* why) {
+        if (!device) return;
+        std::vector<unsigned char> blob;
+        if (!SerializeDiskCache(device, blob)) return;
+        bool shouldSave = false;
+        {
+            AcquireSRWLockExclusive(&g_diskCacheLock);
+            auto it = g_diskCaches.find(device);
+            if (it == g_diskCaches.end() || it->second.banned || !it->second.deviceAlive) { ReleaseSRWLockExclusive(&g_diskCacheLock); return; }
+            const unsigned long long now = GetTickCount64();
+            // Never rewrite a 30 MB file more than once every two seconds.
+            if (now - it->second.lastSave >= 2000) { it->second.lastSave = now; shouldSave = true; }
+            ReleaseSRWLockExclusive(&g_diskCacheLock);
+        }
+        if (!shouldSave) return;
+        wchar_t path[2048]{};
+        DiskCachePath(path, _countof(path), L"VulkanProxy_pipeline_cache.bin");
+        WriteWholeFileAtomic(path, blob);
+        const LONG n = InterlockedIncrement(&g_diskCacheSaves);
+        if (n == 1 || why == nullptr)
+            LogLine("PIPELINE CACHE: saved %zu bytes to %ls (%s)", blob.size() - 24, path, why ? why : "exit");
+    }
+
+    void SaveAllDiskCaches(const char* why) {
+        std::vector<VkDevice> devices;
+        {
+            AcquireSRWLockExclusive(&g_diskCacheLock);
+            for (const auto& kv : g_diskCaches) if (kv.second.cache && !kv.second.banned) devices.push_back(kv.first);
+            ReleaseSRWLockExclusive(&g_diskCacheLock);
+        }
+        for (VkDevice d : devices) SaveDiskCacheFor(d, why);
+    }
+
+    bool IsProxyOwnedCache(VkPipelineCache cache) {
+        if (cache == VK_NULL_HANDLE) return false;
+        bool mine = false;
+        AcquireSRWLockExclusive(&g_diskCacheLock);
+        for (const auto& kv : g_diskCaches)
+            if (kv.second.cache == cache) { mine = true; break; }
+        ReleaseSRWLockExclusive(&g_diskCacheLock);
+        return mine;
+    }
+
+    // True when at least one device was saved and then correctly forgotten. DllMain reads
+    // this to decide whether its own save would be touching a live device or a dead one.
+    bool AnyDiskCachePending() {
+        AcquireSRWLockExclusive(&g_diskCacheLock);
+        bool pending = false;
+        for (const auto& kv : g_diskCaches)
+            if (kv.second.cache && !kv.second.banned && kv.second.deviceAlive) { pending = true; break; }
+        ReleaseSRWLockExclusive(&g_diskCacheLock);
+        return pending;
+    }
+
+    void LogDiskCacheState() {
+        AcquireSRWLockExclusive(&g_diskCacheLock);
+        const size_t known = g_diskCaches.size();
+        ReleaseSRWLockExclusive(&g_diskCacheLock);
+        LogLine("PIPELINE CACHE: %zu device slot(s) still known at exit%s", known,
+            known ? "" : " - every device was already destroyed and saved, nothing left to do");
+    }
+
+    // A cache keeps every compiled pipeline forever, so a long run over several loading
+    // screens would grow it without limit. Vulkan allows trimming it: the data of
+    // pipelines that are still alive stays valid (the driver keeps what it needs), and
+    // vkGetPipelineCacheData then returns a much smaller file.
+    //
+    // This is deliberately conservative. The call is skipped entirely when the driver
+    // extension is not advertised, so a driver that does not implement trimming is never
+    // handed a control value it does not know.
+    void NotePipelineCacheTrim(VkDevice device) {
+        if (!device || !PipelineCacheWanted()) return;
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        bool due = false;
+        {
+            AcquireSRWLockExclusive(&g_diskCacheLock);
+            auto it = g_diskCaches.find(device);
+            if (it == g_diskCaches.end() || !it->second.cache || it->second.banned || !it->second.deviceAlive) {
+                ReleaseSRWLockExclusive(&g_diskCacheLock);
+                return;
+            }
+            if (it->second.batches >= 5000 && it->second.batches % 5000 == 0) {
+                cache = it->second.cache;
+                due = true;
+            }
+            ReleaseSRWLockExclusive(&g_diskCacheLock);
+        }
+        if (!due) return;
+        static volatile LONG trimReported = 0;
+        auto getMemory = RealExport<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+        // Declared locally instead of using PFN_vkTrimPipelineCacheEXT: that typedef only
+        // exists in Vulkan headers new enough to know VK_EXT_pipeline_cache_control, and a
+        // build with an older SDK must still compile.
+        using TrimFn = void (VKAPI_PTR*)(VkDevice, VkPipelineCache);
+        TrimFn trim = nullptr;
+        if (getMemory) trim = reinterpret_cast<TrimFn>(getMemory(device, "vkTrimPipelineCacheEXT"));
+        if (!trim) {
+            if (InterlockedIncrement(&trimReported) == 1)
+                LogLine("PIPELINE CACHE: growth is not trimmed - this driver does not offer VK_EXT_pipeline_cache_control (the cache simply keeps growing, which is harmless)");
+            return;
+        }
+        trim(device, cache);
+        if (InterlockedIncrement(&trimReported) == 1)
+            LogLine("PIPELINE CACHE: trimmed with vkTrimPipelineCacheEXT (the driver controls what is actually dropped)");
+    }
+
+    // The game destroys its VkDevice at exit. Nothing may touch that handle afterwards -
+    // a save at DLL_PROCESS_DETACH would then call vkGetPipelineCacheData on a dead device
+    // and crash the game ON EXIT, which is the worst place to crash (it looks like the
+    // proxy broke the shutdown). The slot is saved and then forgotten here instead.
+    void ForgetDeviceForCache(VkDevice device) {
+        if (!device) return;
+        SaveDiskCacheFor(device, "the game destroyed the device");
+        AcquireSRWLockExclusive(&g_diskCacheLock);
+        g_diskCaches.erase(device);
+        ReleaseSRWLockExclusive(&g_diskCacheLock);
+    }
+
+    // Called from the crash path: a cache that produced a driver crash is never used
+    // again in this session and its file is removed, so the next run starts clean.
+    void DropDiskCacheFor(VkDevice device, const char* why) {
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        {
+            AcquireSRWLockExclusive(&g_diskCacheLock);
+            auto it = g_diskCaches.find(device);
+            if (it == g_diskCaches.end()) { ReleaseSRWLockExclusive(&g_diskCacheLock); return; }
+            if (it->second.banned) { ReleaseSRWLockExclusive(&g_diskCacheLock); return; }
+            it->second.banned = true;
+            cache = it->second.cache;
+            it->second.cache = VK_NULL_HANDLE;
+            ReleaseSRWLockExclusive(&g_diskCacheLock);
+        }
+        InterlockedIncrement(&g_diskCacheBanned);
+        wchar_t path[2048]{};
+        DiskCachePath(path, _countof(path), L"VulkanProxy_pipeline_cache.bin");
+        DeleteFileW(path);
+        // Outside the lock: destroying a cache makes the driver write/flush.
+        if (cache) {
+            auto destroy = RealExport<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache");
+            if (destroy) destroy(device, cache, nullptr);
+        }
+        LogLine("PIPELINE CACHE: DISABLED for this session and its file deleted (%s). The next run compiles from scratch: "
+            "a cache must never turn into a crash loop.", why ? why : "driver crash");
+    }
+
     // Declared here because the summary below is defined before the driver-call
     // machinery that owns this counter (definition is further down, same namespace).
     extern volatile LONG g_driverCrashCount;
@@ -6224,6 +6753,19 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         LogSoftwareRtReadiness();
         LogLine("PROXY SUMMARY: crashes     : %ld driver crash(es) caught, %ld allocation failure(s)",
             (long)g_driverCrashCount, (long)g_vkAllocFail);
+        {
+            const long saves = (long)g_diskCacheSaves, loads = (long)g_diskCacheLoads, banned = (long)g_diskCacheBanned;
+            uint64_t total = 0, perType[VK_MAX_MEMORY_TYPES] = {};
+            uint64_t topSizes[5] = {}; uint32_t topCounts[5] = {}, topTypes[5] = {};
+            int topFound = 0; bool overflowed = false;
+            LogLedgerTop(topSizes, topCounts, topTypes, topFound, total, perType, overflowed);
+            LogLine("PROXY SUMMARY: pipelines   : cache %s, %ld save(s), %ld reuse(s)%s",
+                banned ? "DISABLED (a driver crash happened while compiling)" : "active",
+                saves, loads, banned ? " - the file was deleted, the next run compiles from scratch" : "");
+            LogLine("PROXY SUMMARY: memory      : this process still holds %.0f MB of VkDeviceMemory%s",
+                static_cast<double>(total) / (1024.0 * 1024.0),
+                overflowed ? " (the ledger hit its limit, so this is a lower bound)" : "");
+        }
         if ((long)g_vkAllocFail > 0)
             LogLine("PROXY SUMMARY: verdict     : OUT OF DEVICE MEMORY - lower texture quality/resolution; this is not a replacement problem");
         else if ((long)g_driverCrashCount > 0)
@@ -7266,8 +7808,10 @@ if (si.rewritten) return std::string();
 
     // Shader-module creation uses its own lock when SerializeCompile=1.
     template<class F> bool DriverCall(F&& f) {
-        return DriverCallWithLock(f, &g_compileLock,
-            g_spvCfg.serializeCompile != 0, "shader-module");
+        const bool serialize = SerializeCompileActive();
+        const bool ok = DriverCallWithLock(f, &g_compileLock, serialize, "shader-module");
+        NoteCompileOutcome(ok);
+        return ok;
     }
 
     // Create a real, driver-owned module that draws nothing. Used whenever a stage
@@ -7328,11 +7872,20 @@ if (si.rewritten) return std::string();
         SRWLOCK* lock = nullptr;
         bool takeLock = false;
         const char* kind = "pipeline";
-        if (g_spvCfg.serializeCompile != 0) {
+        if (SerializeCompileActive()) {
             if (cache == VK_NULL_HANDLE) {
                 lock = &g_nullPipelineLock;
                 takeLock = true;
                 kind = "pipeline-null-cache";
+            } else if (IsProxyOwnedCache(cache)) {
+                // The game passed VK_NULL_HANDLE here and the proxy supplied this cache a
+                // moment ago. Before v28 every such call went through the one null-cache
+                // lock (6632 of 6636 pipeline calls in a real log), so 8 compiling threads
+                // were serialized by the proxy itself. The driver already serializes access
+                // to a single VkPipelineCache, so nothing is gained by queuing here.
+                lock = nullptr;
+                takeLock = false;
+                kind = "pipeline-proxy-cache";
             } else {
                 lock = GetPipelineCacheLock(cache);
                 if (lock) {
@@ -7368,6 +7921,7 @@ if (si.rewritten) return std::string();
                 (unsigned long long)driverElapsedMs, (void*)cache, kind);
         };
         const bool ok = DriverCallWithLock(tracedCall, lock, takeLock, kind);
+        NoteCompileOutcome(ok);
         const ULONGLONG elapsedMs = GetTickCount64() - startMs;
         LogLine("PIPELINE EXIT id=%ld api=%s thread=%lu driverOk=%u result=%d elapsed=%llu ms cache=%p lock=%s job=%s",
             (long)callId, apiName ? apiName : "unknown", (unsigned long)threadId,
@@ -8902,22 +9456,92 @@ inline void LogVramState(const char* why) {
     if (!realProps) { LogLine("MEMORY: (%s) cannot query heap sizes", why); return; }
     VkPhysicalDeviceMemoryProperties mp{};
     realProps(pd, &mp);
+
+    // How much room is really left. Heap *size* alone cannot distinguish "the card is
+    // full" from "one request is too big for the free block", and those need different
+    // fixes. VK_EXT_memory_budget reports usage for every allocation in the process,
+    // not only the ones the proxy happens to know about.
+    uint64_t budgetUsed[VK_MAX_MEMORY_HEAPS] = {};
+    uint64_t budgetAvail[VK_MAX_MEMORY_HEAPS] = {};
+    bool haveBudget = false;
+    {
+        auto enumInst = RealExport<PFN_vkEnumerateInstanceExtensionProperties>("vkEnumerateInstanceExtensionProperties");
+        auto props2 = RealExport<PFN_vkGetPhysicalDeviceMemoryProperties2>("vkGetPhysicalDeviceMemoryProperties2");
+        bool extPresent = false;
+        if (enumInst) {
+            uint32_t n = 0;
+            if (enumInst(nullptr, &n, nullptr) == VK_SUCCESS && n > 0) {
+                std::vector<VkExtensionProperties> v(n);
+                if (enumInst(nullptr, &n, v.data()) == VK_SUCCESS)
+                    for (const auto& e : v) if (!std::strcmp(e.extensionName, "VK_EXT_memory_budget")) extPresent = true;
+            }
+        }
+        if (extPresent && props2) {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+            VkPhysicalDeviceMemoryProperties2 mp2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+            mp2.pNext = &budget;
+            props2(pd, &mp2);
+            for (uint32_t h = 0; h < mp2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; ++h) {
+                budgetUsed[h] = budget.heapUsage[h];
+                budgetAvail[h] = budget.heapBudget[h];
+            }
+            haveBudget = true;
+        }
+    }
+
     for (uint32_t h = 0; h < mp.memoryHeapCount && h < 8; ++h) {
         const bool local = (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
-        LogLine("MEMORY: (%s) heap %u: %s, %.0f MB", why, h, local ? "DEVICE_LOCAL" : "host",
-            static_cast<double>(mp.memoryHeaps[h].size) / (1024.0 * 1024.0));
+        const double sizeMb = static_cast<double>(mp.memoryHeaps[h].size) / (1024.0 * 1024.0);
+        if (haveBudget && budgetAvail[h]) {
+            // "left of budget" is the number that decides the answer: a budget much
+            // smaller than the heap means the driver already holds memory back.
+            const double usedMb = static_cast<double>(budgetUsed[h]) / (1024.0 * 1024.0);
+            const double budgetMb = static_cast<double>(budgetAvail[h]) / (1024.0 * 1024.0);
+            LogLine("MEMORY: (%s) heap %u: %s, %.0f MB total - in use %.0f MB, %.0f MB left of a %.0f MB budget (%.0f%% full)",
+                why, h, local ? "DEVICE_LOCAL" : "host", sizeMb, usedMb,
+                (usedMb < budgetMb) ? (budgetMb - usedMb) : 0.0, budgetMb,
+                budgetMb > 0.0 ? (usedMb * 100.0 / budgetMb) : 0.0);
+        } else {
+            LogLine("MEMORY: (%s) heap %u: %s, %.0f MB (VK_EXT_memory_budget is not available, so only the total is known)",
+                why, h, local ? "DEVICE_LOCAL" : "host", sizeMb);
+        }
     }
+
     // A failure on a DEVICE_LOCAL type is VRAM; on a host-visible type it is RAM, and
     // the fix for those two is completely different.
+    uint32_t failHeap = 0xFFFFFFFFu;
     if (g_vramFailType < VK_MAX_MEMORY_TYPES && g_vramFailType < mp.memoryTypeCount) {
         const VkMemoryType& mt = mp.memoryTypes[g_vramFailType];
         if (mt.heapIndex < mp.memoryHeapCount) {
-            LogLine("MEMORY: (%s) failing type %u -> heap %u (%.0f MB, %s), propertyFlags=0x%X", why,
-                g_vramFailType, mt.heapIndex,
+            failHeap = mt.heapIndex;
+            LogLine("MEMORY: (%s) failing type %u -> heap %u (%.0f MB, %s), propertyFlags=0x%X",
+                why, g_vramFailType, mt.heapIndex,
                 static_cast<double>(mp.memoryHeaps[mt.heapIndex].size) / (1024.0 * 1024.0),
                 (mp.memoryHeaps[mt.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? "DEVICE_LOCAL" : "host",
                 (unsigned)mt.propertyFlags);
         }
+    }
+
+    // What this process itself already holds, from the proxy's own ledger: the budget
+    // above includes everything, this says how much of it arrived as explicit
+    // VkDeviceMemory. A large gap between the two means an allocator (the game's own or
+    // the driver's internal) is the one sitting on the memory.
+    uint64_t topSizes[5] = {}, perType[VK_MAX_MEMORY_TYPES] = {}, total = 0;
+    uint32_t topCounts[5] = {}, topTypes[5] = {};
+    int topFound = 0;
+    bool overflowed = false;
+    LogLedgerTop(topSizes, topCounts, topTypes, topFound, total, perType, overflowed);
+    LogLine("MEMORY: (%s) this process owns %.0f MB of VkDeviceMemory%s", why,
+        static_cast<double>(total) / (1024.0 * 1024.0),
+        overflowed ? " (the ledger hit its limit, so this is a lower bound)" : "");
+    if (g_vramFailType < VK_MAX_MEMORY_TYPES)
+        LogLine("MEMORY: (%s) of that, %.0f MB is in the failing memory type %u",
+            why, static_cast<double>(perType[g_vramFailType]) / (1024.0 * 1024.0), g_vramFailType);
+    if (failHeap != 0xFFFFFFFFu && failHeap < VK_MAX_MEMORY_HEAPS && !perType[failHeap] && !total)
+        LogLine("MEMORY: (%s) the ledger is empty, so the proxy did not see the allocations that filled the heap", why);
+    for (int i = 0; i < topFound; ++i) {
+        LogLine("MEMORY: (%s) alive now: %u x %.2f MB (memory type %u)", why, topCounts[i],
+            static_cast<double>(topSizes[i]) / (1024.0 * 1024.0), topTypes[i]);
     }
 }
 
@@ -8968,6 +9592,10 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pInfo,
             }
         }
     } else {
+        // Every live VkDeviceMemory is tracked so an out-of-memory report can say how much
+        // this process itself holds. The ledger was blind before v28.
+        if (pInfo && pMemory && *pMemory && !IsFake(*pMemory))
+            LedgerAdd(*pMemory, pInfo->allocationSize, pInfo->memoryTypeIndex);
         static volatile LONG count = 0;
         if (InterlockedIncrement(&count) <= 30) {
             LogLine("vkAllocateMemory: size=%llu typeIdx=%u",
@@ -8976,6 +9604,25 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pInfo,
         }
     }
     return r;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
+    auto real = RealExport<PFN_vkDestroyDevice>("vkDestroyDevice");
+    if (!real) return;
+    // Save and forget BEFORE the device dies: a later save would use a dead handle.
+    ForgetDeviceForCache(device);
+    real(device, pAllocator);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* pAllocator) {
+    auto real = RealExport<PFN_vkFreeMemory>("vkFreeMemory");
+    if (!real) return;
+    // Entries go away with the device, and the ledger must not keep counting memory the
+    // game gave back - otherwise the "this process owns ..." line only ever grows.
+    LedgerRemove(memory);
+    real(device, memory, pAllocator);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -9601,6 +10248,10 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count
                 i, pCreateInfos[i].renderPass, pCreateInfos[i].layout, pCreateInfos[i].stageCount);
         }
     }
+    // The game passes VK_NULL_HANDLE on every call (a real log: 1659 pipeline
+    // compilations, zero cache objects), so the driver recompiles everything on every
+    // launch. Hand it the proxy's own cache instead - the handle never leaves the proxy.
+    if (cache == VK_NULL_HANDLE) cache = DiskCacheFor(device);
     auto real = RealExport<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines");
     if (!real) {
         LogLine("vkCreateGraphicsPipelines: RealExport returned NULL -> FAKE pipelines");
@@ -9763,7 +10414,12 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count
     VkResult r = VK_ERROR_UNKNOWN;
     if (!DriverCallPipeline(cache, "vkCreateGraphicsPipelines", &r, [&]() { r = real(device, cache, count, mods.data(), pAllocator, pPipelines); })) {
         LogLine("CAUGHT driver crash in vkCreateGraphicsPipelines (count=%u) -> FAKE pipelines", count);
+        // A crash inside a cached compile is the one case where the cache itself may be
+        // the cause; it is dropped (and its file deleted) rather than risked again.
+        DropDiskCacheFor(device, "the driver crashed while compiling a graphics pipeline");
         r = VK_ERROR_UNKNOWN;
+    } else {
+        NotePipelineBatch(device, count);
     }
     
     // Если реальный драйвер по каким-то причинам все равно вернул ошибку - подсовываем фейк
@@ -9852,6 +10508,7 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkComputePipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    if (pipelineCache == VK_NULL_HANDLE) pipelineCache = DiskCacheFor(device);
     auto real = RealExport<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
     if (!real) return VK_ERROR_INITIALIZATION_FAILED;
     if (!pCreateInfos || createInfoCount == 0)
@@ -9941,6 +10598,7 @@ vkCreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache, uint32_
     VkResult cr = VK_ERROR_UNKNOWN;
     if (!DriverCallPipeline(pipelineCache, "vkCreateComputePipelines", &cr, [&]() { cr = real(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines); })) {
         LogLine("CAUGHT driver crash in vkCreateComputePipelines (count=%u) -> FAKE pipelines", createInfoCount);
+        DropDiskCacheFor(device, "the driver crashed while compiling a compute pipeline");
         for (uint32_t i = 0; i < createInfoCount && i < 4; ++i) {
             char d[180];
             DescribeModule(pCreateInfos[i].stage.module, d, sizeof(d));
@@ -10473,6 +11131,13 @@ vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsIn
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pInfo,
     const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory);
+// v28: the ledger tracks frees, so this must be the proxy's own body and not the thunk
+// that jumps straight into the driver.
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* pAllocator);
+// v28: needed to save the pipeline cache before the device disappears.
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -11056,6 +11721,8 @@ namespace {
         if (!strcmp(name, "vkCmdDispatchIndirect")) return reinterpret_cast<PFN_vkVoidFunction>(&vkCmdDispatchIndirect);
         if (!strcmp(name, "vkQueuePresentKHR")) return reinterpret_cast<PFN_vkVoidFunction>(&vkQueuePresentKHR);
         if (!strcmp(name, "vkCreateSwapchainKHR")) return reinterpret_cast<PFN_vkVoidFunction>(&vkCreateSwapchainKHR);
+        if (!strcmp(name, "vkFreeMemory")) return reinterpret_cast<PFN_vkVoidFunction>(&vkFreeMemory);
+        if (!strcmp(name, "vkDestroyDevice")) return reinterpret_cast<PFN_vkVoidFunction>(&vkDestroyDevice);
         if (!strcmp(name, "vkCmdBeginRendering") || !strcmp(name, "vkCmdBeginRenderingKHR"))
             return reinterpret_cast<PFN_vkVoidFunction>(&vkCmdBeginRendering);
         if (!strcmp(name, "vkCmdEndRendering") || !strcmp(name, "vkCmdEndRenderingKHR"))
@@ -11232,6 +11899,14 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         // The milestone tables are printed while the game runs; at exit the final state
         // must be in the log too, whatever the module count was, or the last table read
         // by a human is an outdated one.
+        // Save the pipeline cache BEFORE the summary, so the summary can report it and a
+        // run that is closed afterwards still keeps the compiled pipelines.
+        // DllMain is outside every namespace, so the cache code must be named explicitly.
+        // Only touch devices that are still alive. If the game destroyed its VkDevice
+        // (the normal case), ForgetDeviceForCache already saved everything and this does
+        // nothing at all - calling into a destroyed device here would crash on exit.
+        if (AnyDiskCachePending()) SaveAllDiskCaches("exit");
+        else LogDiskCacheState();
         LogReplacementSummary();
         LogProxySummary();
         if (reserved != nullptr) {
