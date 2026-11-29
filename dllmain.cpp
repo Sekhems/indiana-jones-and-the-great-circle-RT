@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v41";
+    constexpr const char* kProxyVersion = "v42";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "The census now says how many of the ray-tracing modules actually start a ray: in the v40 log all 93 fragment modules initialise a query and trace, while 93 vertex modules carry the capability and never use it. A module with no query is reported as such instead of being described as a ray user";
+    constexpr const char* kProxyBuildNotes = "The answer to a ray now follows the shape of the module (RayMissMode=0): a module with a Proceed loop is a TRACE and gets a consistent intersection at the ray\x27s own tMax, because it skips every candidate whose type is 0 and therefore never finds a material; a module with one query and no loop is a SHADOW TEST and keeps \x22nothing hit\x22, because there type!=0 means blocked";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -5177,7 +5177,25 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         //   6031/6032 object<->world matrices
         // mode 0 = HIT, 1 = MISS, 2 = OCCLUDED (see kRayOccludedDistance).
         const int missMode = g_spvCfg.rayMissMode;
-        auto kindForOp = [](uint32_t op, int mode) -> int {
+        // ---- the module's SHAPE decides the answer (v42) ------------------------
+        // A module that runs a Proceed loop is a TRACE: it reads the intersection type,
+        // and "type == 0" means "skip this candidate". Answering 0 for every candidate
+        // makes the loop end with nothing found, so the fragment writes nothing and the
+        // surface stays exactly as it was - measured: the tarp is 3/255 while the brick
+        // wall in the same shade is 131/255. A module with ONE query and no loop is a
+        // SHADOW TEST: there "type != 0" means "blocked", and a hit would darken the whole
+        // scene. The two want opposite answers, so one answer for both cannot be right -
+        // which is what every build up to v41 tried.
+        bool hasProceedLoop = false;
+        int  queryCount = 0;
+        for (const Inst& I : insts) {
+            if (I.op == 4473) ++queryCount;
+            else if (I.op == 4477) { hasProceedLoop = true; break; }
+        }
+        // Mode 0 is the default and must do no harm: it is "adaptive", i.e. the answer
+        // follows the shape. Modes 1..3 stay exactly as documented for experiments.
+        const bool traceReply = (missMode == 0) && hasProceedLoop;
+        auto kindForOp = [traceReply](uint32_t op, int mode) -> int {
             const bool miss = (mode == 1);          // every intersection read says "nothing"
             const bool occl = (mode == 2);           // every intersection read says "blocked here"
             // Mode 3 is not a fourth kind of intersection: it is MISS said in every way
@@ -5197,7 +5215,15 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // Everything that describes the INTERSECTION reads the same "nothing hit" in
             // miss mode: type 0, distance 0, no front face, nothing solid. That is the
             // combination the shaders test with `if (type == 0) return sky;`.
-            case 4479: return (miss || shadow) ? 0 : 4;   // IntersectionType: 0 = none, 1 = triangle
+            // IntersectionType: 4 = "one" (a triangle), 0 = none.
+            //
+            // This single read decides the picture, and it decides it OPPOSITELY for the
+            // two shapes: a TRACE skips every candidate whose type is 0 and therefore never
+            // finds a material, while a SHADOW TEST reads type != 0 as "blocked". Answering
+            // "triangle" for everything is what v41 shipped, and the tarp stayed black
+            // because the trace skipped; answering "none" for everything blacked out the
+            // whole scene. The shape now picks the answer, per module.
+            case 4479: return occl ? 4 : ((miss || shadow) ? 0 : (traceReply ? 4 : 0));
             // T = 0 for the occluding reply: the surface blocks the ray exactly at its
             // own origin, which is what makes the shadow/occlusion maths saturate in the
             // "lit" direction instead of fading to nothing.
@@ -5208,20 +5234,25 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // still returns a real surface instead of a transparent miss. OCCLUDED at
             // T = 0 does the opposite - it says "something is exactly here", which is
             // what makes a shadow query report "blocked" and a surface go black.
-            case 6018: return (miss || shadow) ? 0 : (occl ? 0 : 1);   // IntersectionT
+            // IntersectionT. For a trace the honest stand-in is tMax: it is the far end of
+            // the ray the shader itself asked for, so the point lies on the ray and inside
+            // its own range, and any distance-based term reads "far away, nothing near".
+            // T = 0 would claim the surface touches the fragment, which makes some falloffs
+            // saturate to zero - the opposite of what a miss should do.
+            case 6018: return (miss || shadow) ? 0 : (occl ? 0 : (traceReply ? 9 : 0));
             // Barycentrics: kind 5 = the miss reply's own coordinates, NOT one third. The
             // invented triangle's first vertex is the whole reason the other answers agree
             // with each other (see RayMissReply), so both components come from that one
             // place instead of being two separate literals.
-            case 6024: return (miss || shadow) ? 0 : 5;
-            case 6025: return (miss || shadow) ? 0 : 4;   // FrontFace: false on a miss
+            case 6024: return (miss || shadow) ? 0 : ((occl || traceReply) ? 5 : 0);
+            case 6025: return (miss || shadow) ? 0 : ((occl || traceReply) ? 4 : 0);   // FrontFace
             case 6019: case 6020: case 6021: case 6022: case 6023: return 0;
             // tMin, read straight off the module's initialiser (v38). Answering 0 here made
             // the reply self-contradictory whenever the game's tMin was above zero: the
             // shader's own guard (tMin <= T) failed for a hit it had just been told existed.
 
             case 6017: return 0;     // ray flags: nothing truthful can be said, keep 0
-            case 6026: return (miss || shadow) ? 0 : 4;   // CandidateAABBOpaque
+            case 6026: return (miss || shadow) ? 0 : ((occl || traceReply) ? 4 : 0);   // CandidateAABBOpaque
             // Direction and origin are forwarded from the initialiser in pass 2b, never
             // built here; these never reach this function.
             case 6027: case 6028: case 6029: case 6030: return 0;
@@ -5265,11 +5296,22 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // that can be named again.
         std::unordered_map<uint32_t, uint32_t> dirValueByType;
         std::vector<uint32_t> rayDirComp, rayOrgComp;
+        // The ray's own tMax. A trace's invented hit is placed AT tMax: a point on the ray,
+        // inside the range the shader itself asked for, as far away as that ray reaches.
+        // Reusing the module's constant keeps the reply consistent with its own guard
+        // (T <= tMax) instead of contradicting it with a number picked here.
+        uint32_t rayTmaxId = 0;
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
-            if (I.op == 4473 && I.wc >= 9) {
+            // Operand layout, counting the opcode word as w[0]:
+            //   w[1] ray query, w[2..4] origin, w[5] tMin, w[6..8] direction, w[9] tMax
+            // tMax is w[9], NOT w[8] - w[8] is the last direction component, and using it
+            // answered every traced distance with the ray's own direction length (0.5 in the
+            // fixture) instead of its range.
+            if (I.op == 4473 && I.wc >= 10) {
                 rayOrgComp = { w[2], w[3], w[4] };
                 rayDirComp = { w[6], w[7], w[8] };
+                rayTmaxId = w[9];
                 break;
             }
         }
@@ -5330,7 +5372,13 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
                     }
                 }
             }
-            uint32_t cv = constFor(resultType, kindForOp(I.op, missMode));
+            const int kind = kindForOp(I.op, missMode);
+            // kind 9 is the one answer that must reuse the module's own constant: tMax.
+            if (kind == 9 && rayTmaxId) {
+                auto fw2 = tt.floatWidth.find(resultType);
+                if (fw2 != tt.floatWidth.end() && fw2->second == 32) { replValue[resultId] = rayTmaxId; continue; }
+            }
+            uint32_t cv = constFor(resultType, kind == 9 ? 1 : kind);
             if (!cv) {
                 // A type no constant can be built for (a matrix, say). OpConstantNull is
                 // legal for any type made of scalars, vectors, matrices and arrays, and it

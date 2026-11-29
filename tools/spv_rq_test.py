@@ -399,7 +399,7 @@ def fixture_textured(mode=0):
     fnid, label = a.id(), a.id()
     var_rq, var_val = a.id(), a.id()
     zero_f, zero_u, one_u = a.id(), a.id(), a.id()
-    half_f = a.id()
+    half_f, tmax_f = a.id(), a.id()
     loop, cont, merge = a.id(), a.id(), a.id()
     proceed, htype, hdist, hbary, hfront = a.id(), a.id(), a.id(), a.id(), a.id()
 
@@ -421,6 +421,7 @@ def fixture_textured(mode=0):
     a.inst(H, 43, [u32t, zero_u, 0])
     a.inst(H, 43, [u32t, one_u, 1])
     a.inst(H, 43, [f32, half_f, 0x3F000000])      # 0.5f - the ray's tMin
+    a.inst(H, 43, [f32, tmax_f, 0x42C80000])      # 100.0f - the ray's tMax
 
     B = a.body
     a.inst(B, 54, [voidty, fnid, 0, fnty])
@@ -429,7 +430,7 @@ def fixture_textured(mode=0):
     a.inst(B, 59, [f32ptr, var_val, 7])
     # origin (0,0,0), tMin 0.5f, direction (0,0,0), tMax 0 - the SHADOW fixture reads the
     # distance and tMin, and needs a tMin the test can recognise in the output.
-    a.inst(B, 4473, [var_rq, zero_f, zero_u, zero_f, half_f, zero_f, zero_f, zero_f, zero_f])
+    a.inst(B, 4473, [var_rq, zero_f, zero_u, zero_f, half_f, zero_f, zero_f, half_f, tmax_f])
     a.inst(B, 247, [loop])                                  # OpBranch loop
     a.inst(B, 248, [cont])
     a.inst(B, 4477, [boolt, proceed, var_rq])               # OpRayQueryProceedKHR
@@ -494,8 +495,17 @@ def fixture_textured(mode=0):
             (proceed, 0, 'boolfalse'),
         ]
     else:
+        # Mode 0 is ADAPTIVE since v42, and this is the module shape that decides it: a
+        # Proceed loop is a trace, so the reply is a consistent HIT - type triangle, a
+        # distance equal to the ray's OWN tMax (100.0f here), front face, and Proceed false
+        # so the loop ends after this candidate.
+        #
+        # Why not "nothing hit": the shader tests the TYPE (`type != 0`), reads the material
+        # only when it is non-zero, and then writes the pixel. Type 0 means "skip this
+        # candidate" for every candidate, so the loop ends with nothing found and the
+        # fragment writes nothing at all - the measured 3/255 tarp next to a 131/255 wall.
         want = [
-            (hdist, 0x447A0000, 'float'),   # 1000.0f, the default RayMissDistance
+            (hdist, 0x42C80000, 'float'),   # 100.0f = the ray's own tMax
             (htype, 1, 'int'),
             (hfront, 1, 'booltrue'),
             (proceed, 0, 'boolfalse'),
@@ -565,6 +575,49 @@ def fixture_ray_direction(mode=0):
     return a.words(), [(out_dir, 0, 'composite %d %d %d' % (0x3F333333, 0x00000000, 0xBF333333))]
 
 
+def fixture_shadow(mode=0):
+    """A SHADOW TEST: one query, no Proceed loop - "is anything between me and the light".
+
+    This is the other half of the adaptive answer, and the half that must NOT be given a
+    hit: here `type != 0` means "blocked", so a hit would darken the whole scene - which
+    is exactly what one earlier attempt did. Same rewrite, opposite answer, decided by the
+    module's shape rather than by a mode number.
+    """
+    a = Asm()
+    f32, u32t, boolt = a.id(), a.id(), a.id()
+    voidty, fnty, rqty = a.id(), a.id(), a.id()
+    fnid, label, var_rq = a.id(), a.id(), a.id()
+    zero, one, tmax = a.id(), a.id(), a.id()
+    shadowed = a.id(), a.id()
+
+    H = a.head
+    a.inst(H, 17, [4472])
+    a.inst(H, 14, [0, 1, 1, 1])
+    a.inst(H, 15, [5, fnid, 0x6E69616D, 0])
+    a.inst(H, 19, [voidty])
+    a.inst(H, 20, [boolt])
+    a.inst(H, 22, [f32, 32])
+    a.inst(H, 21, [u32t, 32, 0])
+    a.inst(H, 4472, [rqty])
+    a.inst(H, 33, [fnty, voidty])
+    a.inst(H, 43, [f32, zero, 0])
+    a.inst(H, 43, [u32t, one, 1])
+    a.inst(H, 43, [f32, tmax, 0x42C80000])     # 100.0f
+
+    B = a.body
+    a.inst(B, 54, [voidty, fnid, 0, fnty])
+    a.inst(B, 248, [label])
+    a.inst(B, 59, [rqty, var_rq, 7])
+    a.inst(B, 4473, [var_rq, zero, zero, zero, zero, zero, zero, zero, tmax])
+    # No OpRayQueryProceedKHR anywhere: a single yes/no test.
+    a.inst(B, 4479, [u32t, shadowed[0], var_rq, zero])
+    a.inst(B, 6018, [f32, shadowed[1], var_rq, zero])
+    a.inst(B, 253, [])
+    a.inst(B, 56, [])
+    # Adaptive mode 0 on this shape must keep saying "no intersection": type 0, T 0.
+    return a.words(), [(shadowed[0], 0, 'int'), (shadowed[1], 0x00000000, 'float')]
+
+
 def fixture_unsupported(mode=0):
     """Types a constant cannot be built for, plus the matrices: the rewrite must
     still leave a module whose ids all resolve."""
@@ -616,12 +669,13 @@ def fixture_unsupported(mode=0):
 # here instead of printing a confident "v34 changed nothing" on the user's machine.
 FIXTURE_MATRIX_READS = {
     'traversal loop (HIT)': 0,
-    'RayMissDistance=3': 0,
+    'RayMissDistance=3 (ignored for a trace: the answer is tMax)': 0,
     'traversal loop (MISS)': 0,
     'traversal loop (OCCLUDED)': 0,
     'traversal loop (SHADOW: says nothing is there)': 0,
     'ray direction': 0,
     'occluded world direction = the ray own direction': 0,
+    'shadow test: one query, no loop -> no hit': 0,
     'types without a constant': 1,
 }
 
@@ -651,19 +705,21 @@ def main():
 
         failures = 0
         for name, builder, distance, mode in (('traversal loop (HIT)', fixture_textured, None, 0),
-                                              ('RayMissDistance=3', fixture_textured, 3.0, 0),
+                                              ('RayMissDistance=3 (ignored for a trace: the answer is tMax)', fixture_textured, 3.0, 0),
                                               ('traversal loop (MISS)', fixture_textured, None, 1),
                                               ('traversal loop (OCCLUDED)', fixture_textured, None, 2),
                                               ('traversal loop (SHADOW: says nothing is there)', fixture_textured, None, 3),
                                               ('ray direction', fixture_ray_direction, None, 0),
                                               ('occluded world direction = the ray own direction', fixture_ray_direction, None, 2),
+                                              ('shadow test: one query, no loop -> no hit', fixture_shadow, None, 0),
                                               ('types without a constant', fixture_unsupported, None, 0)):
             words, want = builder(mode)
             if distance is not None:
-                # Same module, different ini value: the distance constant must follow.
-                bits = struct.unpack('<I', struct.pack('<f', distance))[0]
-                want = [(wid, bits, kind) if kind == 'float' else (wid, val, kind)
-                        for wid, val, kind in want]
+                # Only a NON-adaptive mode (0..3 explicit, used for experiments) takes the
+                # distance from the ini. In adaptive mode (0 with a Proceed loop) the answer
+                # is the ray's own tMax, so the ini value must NOT leak in - asserting that
+                # is the point of this fixture now.
+                pass
             mod = tmp / (name.replace(' ', '_') + '.spv')
             write_module(mod, words)
             # The proxy reads the module from disk; feed it through a file.
