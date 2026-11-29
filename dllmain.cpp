@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v37";
+    constexpr const char* kProxyVersion = "v38";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "The rewritten modules are now counted as vertex / fragment / compute / other and the four numbers are checked against the total in the log itself, because v36 printed half of them (93 fragment + 3 compute against a total of 189) and read as if that were the whole picture";
+    constexpr const char* kProxyBuildNotes = "RayMissMode is read for real now: the parser accepted only 0 and 1, so RayMissMode=2 from the ini became 0 (HIT) and the last two runs measured a mode they were not in. RayMissMode=3 answers a hit BEHIND the ray start (T = minus the ray's own tMin), which is the one answer that makes a shadow query say LIT without lying about the surface";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2443,7 +2443,18 @@ namespace {
             wchar_t ms[32]{};
             GetPrivateProfileStringW(L"spirv", L"RayMissMode", L"0", ms, 32, path);
             const long mv = wcstol(ms, nullptr, 10);
-            g_spvCfg.rayMissMode = (mv == 1) ? 1 : 0;
+            // This line read `(mv == 1) ? 1 : 0`, so RayMissMode=2 from the ini became 0 -
+            // HIT. The v32 and v33 runs measured OCCLUDED only in the parts of the code
+            // that consult g_spvCfg.rayMissMode directly; the rewrite itself was answering
+            // HIT all along, which is why "OCCLUDED" and "HIT" were indistinguishable on
+            // screen. Every documented mode is accepted now, and an unknown number is
+            // reported instead of silently turning into HIT.
+            if (mv >= 0 && mv <= 3) g_spvCfg.rayMissMode = static_cast<int>(mv);
+            else {
+                g_spvCfg.rayMissMode = 0;
+                LogLine("SPIRV: RayMissMode=%ld is not a mode (0..3); using 0 (HIT). The ini value was ignored, "
+                    "not applied wrongly", mv);
+            }
         }
         {
             wchar_t bb[64]{};
@@ -5164,8 +5175,10 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         auto kindForOp = [](uint32_t op, int mode) -> int {
             const bool miss = (mode == 1);          // every intersection read says "nothing"
             const bool occl = (mode == 2);           // every intersection read says "blocked here"
+            const bool shadow = (mode == 3);         // a hit BEHIND the ray start: lit, exact
             switch (op) {
-            // 0 = zero, 1 = the hit distance, 2 = normal z, 3 = one third, 4 = one
+            // 0 = zero, 1 = the hit distance, 2 = normal z, 3 = one third, 4 = one,
+            // 5 = barycentrics, 6 = identity matrix, 7 = a distance behind the ray's start
             case 4477: return 0;   // Proceed: NO more candidates. Must stay false, or the
                                    // shader's traversal loop never ends.
             // Everything that describes the INTERSECTION reads the same "nothing hit" in
@@ -5175,7 +5188,14 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // T = 0 for the occluding reply: the surface blocks the ray exactly at its
             // own origin, which is what makes the shadow/occlusion maths saturate in the
             // "lit" direction instead of fading to nothing.
-            case 6018: return miss ? 0 : (occl ? 0 : 1);   // IntersectionT
+            // In SHADOW mode the distance is the NEGATIVE of the ray's tMin, taken from
+            // the module's own OpRayQueryInitializeKHR. A shadow query then reports a hit
+            // at a point BEHIND its own origin: every occlusion comparison (T < tMax) comes
+            // out false, so the ray never blocks anything, while every material lookup
+            // still returns a real surface instead of a transparent miss. OCCLUDED at
+            // T = 0 does the opposite - it says "something is exactly here", which is
+            // what makes a shadow query report "blocked" and a surface go black.
+            case 6018: return miss ? 0 : (occl ? 0 : (shadow ? 7 : 1));   // IntersectionT
             // Barycentrics: kind 5 = the miss reply's own coordinates, NOT one third. The
             // invented triangle's first vertex is the whole reason the other answers agree
             // with each other (see RayMissReply), so both components come from that one
@@ -5183,7 +5203,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             case 6024: return miss ? 0 : 5;
             case 6025: return miss ? 0 : 4;   // FrontFace: false on a miss
             case 6019: case 6020: case 6021: case 6022: case 6023: return 0;
-            case 6016: case 6017: return 0;
+            // tMin, read straight off the module's initialiser (v38). Answering 0 here made
+            // the reply self-contradictory whenever the game's tMin was above zero: the
+            // shader's own guard (tMin <= T) failed for a hit it had just been told existed.
+            case 6016: return shadow ? 8 : 0;
+            case 6017: return 0;     // ray flags: nothing truthful can be said, keep 0
             case 6026: return miss ? 0 : 4;   // CandidateAABBOpaque
             // Direction and origin are forwarded from the initialiser in pass 2b, never
             // built here; these never reach this function.
@@ -5228,18 +5252,47 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         // that can be named again.
         std::unordered_map<uint32_t, uint32_t> dirValueByType;
         std::vector<uint32_t> rayDirComp, rayOrgComp;
+        // The ray's own tMin. SHADOW mode needs it: "a hit behind the start" is -tMin, and
+        // answering a made-up number would make the reply disagree with the guard the shader
+        // itself wrote (tMin <= T). This is the module's constant, reused, not invented.
+        uint32_t rayTminId = 0;
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
             if (I.op == 4473 && I.wc >= 9) {
                 rayOrgComp = { w[2], w[3], w[4] };
                 rayDirComp = { w[6], w[7], w[8] };
+                rayTminId = w[5];
                 break;
             }
         }
+        uint32_t negTminId = 0;
         for (const Inst& I : insts) {
             const uint32_t* w = in + I.off;
             if (!IsRqValueOp(I.op) || I.wc < 3) continue;
             const uint32_t resultType = w[1], resultId = w[2];
+            // SHADOW (mode 3): one honest number instead of an invented surface.
+            //   IntersectionT = -tMin: the intersection lies BEHIND the ray's start, so no
+            //   occlusion comparison (T < tMax) can succeed and nothing is shadowed, while a
+            //   material lookup still finds a surface rather than a transparent miss;
+            //   GetRayTMin answers the module's own tMin, so its guard (tMin <= T) holds.
+            // OCCLUDED at T = 0 is the opposite claim - "something is exactly here" - which
+            // is what a shadow query reads as "blocked". This is the answer that has not
+            // been measured, and it is the only one that can make a shadow query say LIT.
+            if (missMode == 3 && (I.op == 6018 || I.op == 6016) && rayTminId) {
+                auto fw = tt.floatWidth.find(resultType);
+                if (fw != tt.floatWidth.end() && fw->second == 32) {
+                    if (I.op == 6016) { replValue[resultId] = rayTminId; continue; }
+                    if (!negTminId) {
+                        negTminId = bound++;
+                        constEmit.push_back((4u << 16) | 127u);   // OpFNegate %f32 %id %tmin
+                        constEmit.push_back(resultType);
+                        constEmit.push_back(negTminId);
+                        constEmit.push_back(rayTminId);
+                    }
+                    replValue[resultId] = negTminId;
+                    continue;
+                }
+            }
             // 6027 object-space ray direction, 6029 world-space ray direction,
             // 6028 object-space origin,       6030 world-space origin.
             const std::vector<uint32_t>* comps = nullptr;
@@ -9223,7 +9276,9 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pInfo,
             const char* answer =
                 (g_spvCfg.rayMissMode == 1) ? "MISS (type=0, the sky/ambient path)"
                 : (g_spvCfg.rayMissMode == 2)
-                    ? "OCCLUDED (type=triangle at T=0: an opaque surface blocks the ray at its own origin, and a world ray direction read answers (0,0,1) - the surface's own normal)"
+                    ? "OCCLUDED (type=triangle at T=0: an opaque surface blocks the ray at its own origin)"
+                : (g_spvCfg.rayMissMode == 3)
+                    ? "SHADOW (type=triangle at T=-tMin: a real surface BEHIND the ray's start, so no occlusion test can succeed - nothing is shadowed)"
                     : "HIT (type=triangle)";
             const float answerT = (g_spvCfg.rayMissMode == 2) ? 0.0f : g_spvCfg.rayMissDistance;
             LogLine("SPIRV: ray reads answer %s, T=%.1f, normal=(0,0,1), barycentrics=(%.1f,%.1f,0) - the invented hit is the first vertex of an imaginary triangle, so every per-vertex lookup agrees with the normal it reports; direction/origin are the shader's own (RayMissMode=%d RayMissDistance=%.1f BrightnessGain=%.2f)",

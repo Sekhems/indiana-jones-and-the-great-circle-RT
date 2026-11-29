@@ -190,6 +190,22 @@ static uint32_t CopySource(const std::vector<uint32_t>& w, uint32_t id) {
     return 0;
 }
 
+// Follow OpFNegate to the constant it negates and return that constant's bits, so a
+// fixture can state "the distance is minus the module's tMin" without hard-coding a float.
+static bool NegatedConstant(const std::vector<uint32_t>& w, uint32_t id, uint32_t& bits) {
+    const uint32_t src = CopySource(w, id);
+    if (!src) return false;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (op == 127 && wc >= 4 && w[i + 2] == src) {      // OpFNegate <type> <result> <operand>
+            uint32_t v = 0, ty = 0;
+            return ConstValue(w, w[i + 3], v, ty) ? (bits = v, true) : false;
+        }
+        i += wc;
+    }
+    return false;
+}
+
 // Is the constant behind `id` the IDENTITY matrix? A zero matrix is legal SPIR-V and
 // completely degenerate: it turns every vector into zero, so a shader converting its
 // light direction through OpRayQueryGetWorldToObjectKHR got nothing and returned black.
@@ -328,6 +344,13 @@ int main(int argc, char** argv) {
                            (int)comps.size() == got;
                 if (okv) for (int k = 0; k < got; ++k) if (comps[k] != tmp[k]) okv = false;
                 Expect(okv, "composite carries the ray's own components");
+            } else if (!strcmp(kind, "negconst")) {
+                // "<id> negconst <bits>": the value is the negation of the constant with
+                // these bits (the ray's own tMin). SHADOW mode relies on exactly this.
+                uint32_t bits = 0;
+                const bool okn = NegatedConstant(out, (uint32_t)id, bits) && bits == (uint32_t)val;
+                Expect(okn, okn ? "the distance is minus the module's own tMin"
+                                : "the distance is NOT minus the module's tMin");
             } else if (!strcmp(kind, "matident")) {
                 std::string why;
                 const bool okm = MatrixIsIdentity(out, (uint32_t)id, why);
@@ -399,6 +422,7 @@ def fixture_textured(mode=0):
     fnid, label = a.id(), a.id()
     var_rq, var_val = a.id(), a.id()
     zero_f, zero_u, one_u = a.id(), a.id(), a.id()
+    half_f = a.id()
     loop, cont, merge = a.id(), a.id(), a.id()
     proceed, htype, hdist, hbary, hfront = a.id(), a.id(), a.id(), a.id(), a.id()
 
@@ -419,13 +443,16 @@ def fixture_textured(mode=0):
     a.inst(H, 43, [f32, zero_f, 0])
     a.inst(H, 43, [u32t, zero_u, 0])
     a.inst(H, 43, [u32t, one_u, 1])
+    a.inst(H, 43, [f32, half_f, 0x3F000000])      # 0.5f - the ray's tMin
 
     B = a.body
     a.inst(B, 54, [voidty, fnid, 0, fnty])
     a.inst(B, 248, [label])
     a.inst(B, 59, [rqty, var_rq, 7])                        # OpVariable Function rayquery
     a.inst(B, 59, [f32ptr, var_val, 7])
-    a.inst(B, 4473, [var_rq, zero_f, zero_u, zero_f, zero_f, zero_f, zero_f, zero_f, zero_f])
+    # origin (0,0,0), tMin 0.5f, direction (0,0,0), tMax 0 - the SHADOW fixture reads the
+    # distance and tMin, and needs a tMin the test can recognise in the output.
+    a.inst(B, 4473, [var_rq, zero_f, zero_u, zero_f, half_f, zero_f, zero_f, zero_f, zero_f])
     a.inst(B, 247, [loop])                                  # OpBranch loop
     a.inst(B, 248, [cont])
     a.inst(B, 4477, [boolt, proceed, var_rq])               # OpRayQueryProceedKHR
@@ -461,6 +488,17 @@ def fixture_textured(mode=0):
         want = [
             (hdist, 0x00000000, 'float'),   # T = 0: blocked right here
             (htype, 1, 'int'),              # IntersectionType = triangle (a real hit)
+            (hfront, 1, 'booltrue'),
+            (proceed, 0, 'boolfalse'),
+            (hbary, 0x3F800000, 'compositebary'),
+        ]
+    elif mode == 3:
+        # SHADOW: a hit behind the ray's start. The fixture's initialiser says tMin = 0.5f
+        # (0x3F000000), so the distance must be -0.5f and GetRayTMin must still be 0.5f -
+        # the shader's own guard (tMin <= T) has to hold for a hit it was told exists.
+        want = [
+            (hdist, 0x3F000000, 'negconst'),
+            (htype, 1, 'int'),
             (hfront, 1, 'booltrue'),
             (proceed, 0, 'boolfalse'),
             (hbary, 0x3F800000, 'compositebary'),
@@ -600,6 +638,7 @@ FIXTURE_MATRIX_READS = {
     'RayMissDistance=3': 0,
     'traversal loop (MISS)': 0,
     'traversal loop (OCCLUDED)': 0,
+    'traversal loop (SHADOW: hit behind the start)': 0,
     'ray direction': 0,
     'occluded world direction = the ray own direction': 0,
     'types without a constant': 1,
@@ -634,6 +673,7 @@ def main():
                                               ('RayMissDistance=3', fixture_textured, 3.0, 0),
                                               ('traversal loop (MISS)', fixture_textured, None, 1),
                                               ('traversal loop (OCCLUDED)', fixture_textured, None, 2),
+                                              ('traversal loop (SHADOW: hit behind the start)', fixture_textured, None, 3),
                                               ('ray direction', fixture_ray_direction, None, 0),
                                               ('occluded world direction = the ray own direction', fixture_ray_direction, None, 2),
                                               ('types without a constant', fixture_unsupported, None, 0)):
