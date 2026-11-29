@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v28";
+    constexpr const char* kProxyVersion = "v29";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "pipelines are cached on disk (the game never created a cache itself), the compile lock can release itself once the driver proves stable, and an out-of-memory report now says how full the heap was and what this process had allocated";
+    constexpr const char* kProxyBuildNotes = "the pipeline cache and the adaptive compile lock are now OPT-IN (both default to the v27 behaviour), nothing calls the driver from DllMain any more, a refused graphics batch is named in the log instead of looking like success, and the out-of-memory report says how full the heap is";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -2150,10 +2150,12 @@ namespace {
         int dumpSamples = 0;       // dump N working compute shaders of two kinds (for comparison with crashing ones)
         int dumpLookupInput = 0;   // dump the first N modules the game hands over, to compare offline with spv_replace
         int verboseResourceK = 0;  // resource-bind heartbeat every N thousand bindings (0 = silent)
-        int serializeCompile = 1; // 0 = never serialize, 1 = always, 2 = adaptive (lock until the driver proves stable)
-        // 0 = the game keeps its own (null) cache, 1 = the proxy compiles into its own cache
-        // but never reads a file, 2 = the cache is also saved next to the dll and reused.
-        int pipelineCacheMode = 2;
+        int serializeCompile = 1; // 0 = never serialize, 1 = always (the v27 behaviour), 2 = adaptive
+        // 0 = the game keeps its own (null) cache - the v27 behaviour, and the default.
+        // 1 = the proxy compiles into its own cache in memory, 2 = that cache is also saved
+        // next to the dll and reused. Both are OPT-IN: they change the handle the driver
+        // receives, so they must not switch themselves on for a GPU that works today.
+        int pipelineCacheMode = 0;
         int promoteFloat16 = 0;   // старый промоутер - ВЫКЛ (ломает layout буферов)
         int lowerFp16 = 0;        // ВЫКЛ: заменяем на комбинированный проход
         int lowerFp16AndInt16 = 1; // новый: fp16 + int16 ALU -> 32 бит
@@ -2364,8 +2366,11 @@ namespace {
         g_spvCfg.logAll         = rd(L"LogAll", 0);
         g_spvCfg.serializeCompile = rd(L"SerializeCompile", 1);
         if (g_spvCfg.serializeCompile < 0 || g_spvCfg.serializeCompile > 2) g_spvCfg.serializeCompile = 1;
-        g_spvCfg.pipelineCacheMode = rd(L"PipelineCache", 2);
-        if (g_spvCfg.pipelineCacheMode < 0 || g_spvCfg.pipelineCacheMode > 2) g_spvCfg.pipelineCacheMode = 2;
+        // Default 0 (off) ON PURPOSE. A missing key must mean "behave exactly like v27",
+        // not "enable an experiment": an old ini that does not mention the key must never
+        // change what the driver is given.
+        g_spvCfg.pipelineCacheMode = rd(L"PipelineCache", 0);
+        if (g_spvCfg.pipelineCacheMode < 0 || g_spvCfg.pipelineCacheMode > 2) g_spvCfg.pipelineCacheMode = 0;
         g_spvCfg.keepCode = rd(L"KeepShaderCode", 1);
         g_spvCfg.traceReplacementShaders = rd(L"TraceReplacementShaders", 0);
         g_spvCfg.followHardwareCaps = rd(L"FollowHardwareCaps", 1);
@@ -6521,6 +6526,11 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
         if (r == VK_SUCCESS && cache) {
             LogLine("PIPELINE CACHE: the proxy now owns one (the game passes VK_NULL_HANDLE to every pipeline call): "
                 "%zu bytes, %s - compiled pipelines are saved when the game exits", blob.size(), seedDesc);
+        } else if (r == static_cast<VkResult>(-11)) {
+            // VK_ERROR_INITIALIZATION_FAILED. The usual cause is not memory: a driver
+            // rejects initial data it does not recognise, so the next run must start from
+            // an empty cache instead of retrying the same file.
+            LogLine("PIPELINE CACHE: the driver refused to create one (VK_ERROR_INITIALIZATION_FAILED) - the cache data was not usable, pipelines are compiled from scratch");
         } else {
             LogLine("PIPELINE CACHE: the driver refused to create one (result=%d) - pipelines are compiled from scratch as before", (int)r);
         }
@@ -6794,9 +6804,12 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             uint64_t topSizes[5] = {}; uint32_t topCounts[5] = {}, topTypes[5] = {};
             int topFound = 0; bool overflowed = false;
             LogLedgerTop(topSizes, topCounts, topTypes, topFound, total, perType, overflowed);
-            LogLine("PROXY SUMMARY: pipelines   : cache %s, %ld save(s), %ld reuse(s)%s",
-                banned ? "DISABLED (a driver crash happened while compiling)" : "active",
-                saves, loads, banned ? " - the file was deleted, the next run compiles from scratch" : "");
+            if (!PipelineCacheWanted())
+                LogLine("PROXY SUMMARY: pipelines   : the proxy does not own a cache (PipelineCache=0) - the game's VK_NULL_HANDLE goes straight to the driver, exactly as before v28");
+            else
+                LogLine("PROXY SUMMARY: pipelines   : cache %s, %ld save(s), %ld reuse(s)%s",
+                    banned ? "DISABLED (a driver crash happened while compiling)" : "active",
+                    saves, loads, banned ? " - the file was deleted, the next run compiles from scratch" : "");
             LogLine("PROXY SUMMARY: memory      : this process still holds %.0f MB of VkDeviceMemory%s",
                 static_cast<double>(total) / (1024.0 * 1024.0),
                 overflowed ? " (the ledger hit its limit, so this is a lower bound)" : "");
@@ -10462,13 +10475,29 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count
     }
 
     VkResult r = VK_ERROR_UNKNOWN;
-    if (!DriverCallPipeline(cache, "vkCreateGraphicsPipelines", &r, [&]() { r = real(device, cache, count, mods.data(), pAllocator, pPipelines); })) {
+    const bool pipelineCallOk = DriverCallPipeline(cache, "vkCreateGraphicsPipelines", &r,
+        [&]() { r = real(device, cache, count, mods.data(), pAllocator, pPipelines); });
+    if (!pipelineCallOk) {
         LogLine("CAUGHT driver crash in vkCreateGraphicsPipelines (count=%u) -> FAKE pipelines", count);
         // A crash inside a cached compile is the one case where the cache itself may be
         // the cause; it is dropped (and its file deleted) rather than risked again.
         DropDiskCacheFor(device, "the driver crashed while compiling a graphics pipeline");
         r = VK_ERROR_UNKNOWN;
     } else {
+        // What the DRIVER said, before the proxy substitutes anything. Without this line a
+        // run where every pipeline became a FAKE handle looks identical to a healthy one:
+        // the game is told VK_SUCCESS and draws nothing. VK_PIPELINE_COMPILE_REQUIRED is
+        // included on purpose - it is not a failure, and lumping it in with the failures
+        // sent people looking for a driver bug that was not there.
+        static volatile LONG pipelineOutcomeLogged = 0;
+        if (r != VK_SUCCESS && r != VK_PIPELINE_COMPILE_REQUIRED_EXT) {
+            if (InterlockedIncrement(&pipelineOutcomeLogged) <= 30)
+                LogLine("PIPELINE RESULT: the driver refused a graphics batch (result=%d, count=%u) - the game is given FAKE pipelines, which draw nothing. This is where a black screen comes from.", (int)r, count);
+        } else if (r == VK_PIPELINE_COMPILE_REQUIRED_EXT) {
+            static volatile LONG compileRequired = 0;
+            if (InterlockedIncrement(&compileRequired) == 1)
+                LogLine("PIPELINE RESULT: the driver asked to defer compilation (VK_PIPELINE_COMPILE_REQUIRED) - not a failure, the game is expected to retry");
+        }
         NotePipelineBatch(device, count);
     }
     
@@ -11949,14 +11978,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         // The milestone tables are printed while the game runs; at exit the final state
         // must be in the log too, whatever the module count was, or the last table read
         // by a human is an outdated one.
-        // Save the pipeline cache BEFORE the summary, so the summary can report it and a
-        // run that is closed afterwards still keeps the compiled pipelines.
-        // DllMain is outside every namespace, so the cache code must be named explicitly.
-        // Only touch devices that are still alive. If the game destroyed its VkDevice
-        // (the normal case), ForgetDeviceForCache already saved everything and this does
-        // nothing at all - calling into a destroyed device here would crash on exit.
-        if (AnyDiskCachePending()) SaveAllDiskCaches("exit");
-        else LogDiskCacheState();
+        // NO driver calls here. DllMain runs under the loader lock, and every save calls
+        // vkGetPipelineCacheData on the ICD: doing that while the loader is locked is a
+        // deadlock waiting to happen, and the device may already be destroyed. The cache
+        // is saved at milestones and in vkDestroyDevice instead, which is where the game
+        // says it is finished with the device. Only a one-line report remains.
+        LogDiskCacheState();
         LogReplacementSummary();
         LogProxySummary();
         if (reserved != nullptr) {
