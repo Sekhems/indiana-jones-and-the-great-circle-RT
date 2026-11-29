@@ -182,6 +182,38 @@ static uint32_t CopySource(const std::vector<uint32_t>& w, uint32_t id) {
     return 0;
 }
 
+// Is the constant behind `id` the IDENTITY matrix? A zero matrix is legal SPIR-V and
+// completely degenerate: it turns every vector into zero, so a shader converting its
+// light direction through OpRayQueryGetWorldToObjectKHR got nothing and returned black.
+// The rewrite must answer the identity, which makes the transform a no-op.
+static bool MatrixIsIdentity(const std::vector<uint32_t>& w, uint32_t id, std::string& why) {
+    const uint32_t src = CopySource(w, id);
+    if (!src) { why = "no OpCopyObject for the matrix read"; return false; }
+    std::vector<uint32_t> cols;
+    bool found = false;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (op == 46 && wc >= 3 && w[i + 2] == src) { why = "the matrix is OpConstantNull (the zero matrix)"; return false; }
+        if (op == 44 && wc >= 3 && w[i + 2] == src) {
+            for (uint32_t k = 3; k < wc; ++k) cols.push_back(w[i + k]);
+            found = true;
+            break;
+        }
+        i += wc;
+    }
+    if (!found || cols.empty()) { why = "the matrix is not a constant composite"; return false; }
+    for (size_t c = 0; c < cols.size(); ++c) {
+        std::vector<uint32_t> vals;
+        if (!CompositeValues(w, cols[c], vals) || vals.empty()) { why = "a matrix column is not a composite"; return false; }
+        for (size_t r = 0; r < vals.size(); ++r) {
+            const uint32_t want = (r == c) ? 0x3F800000u : 0u;   // 1.0f on the diagonal
+            if (vals[r] != want) { why = "a matrix element is not the identity"; return false; }
+        }
+    }
+    return true;
+}
+
+
 static int g_failures = 0;
 static void Expect(bool ok, const char* what) {
     if (!ok) { ++g_failures; printf("  FAIL %s\n", what); }
@@ -275,6 +307,10 @@ int main(int argc, char** argv) {
                            (int)comps.size() == got;
                 if (okv) for (int k = 0; k < got; ++k) if (comps[k] != tmp[k]) okv = false;
                 Expect(okv, "composite carries the ray's own components");
+            } else if (!strcmp(kind, "matident")) {
+                std::string why;
+                const bool okm = MatrixIsIdentity(out, (uint32_t)id, why);
+                Expect(okm, why.empty() ? "the ray transform is the identity matrix, not the zero matrix" : why.c_str());
             } else if (!strcmp(kind, "boolfalse")) {
                 Expect(HasValue(out, (uint32_t)id, 0, 0), "boolean constant is false");
             } else if (!strcmp(kind, "compositebary")) {
@@ -510,7 +546,10 @@ def fixture_unsupported(mode=0):
     a.inst(H, 22, [f16, 16])
     a.inst(H, 21, [u32t, 32, 0])
     a.inst(H, 23, [v4, f32, 4])
-    a.inst(H, 23, [mat4, v4, 4])
+    a.inst(H, 24, [mat4, v4, 4])      # OpTypeMatrix, NOT OpTypeVector: a "matrix" written
+                                      # as OpTypeVector is a different type entirely, and a
+                                      # fixture that does that tests nothing about matrices
+                                      # (it is why the zero matrix survived unnoticed).
     a.inst(H, 4472, [rqty])
     a.inst(H, 33, [fnty, voidty])
     a.inst(H, 43, [f32, c0, 0])
@@ -526,7 +565,9 @@ def fixture_unsupported(mode=0):
     a.inst(B, 4477, [boolt, proceed, var_rq])    # Proceed
     a.inst(B, 253, [])
     a.inst(B, 56, [])
-    return a.words(), [(proceed, 0, 'boolfalse')]
+    # The object<->world transform is the one answer that cannot be zero: a zero matrix
+    # maps every vector to zero, and the shader that asks for it is a lighting shader.
+    return a.words(), [(proceed, 0, 'boolfalse'), (mat, 0, 'matident')]
 
 
 def write_module(path, words):

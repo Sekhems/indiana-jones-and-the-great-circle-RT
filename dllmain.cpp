@@ -147,12 +147,12 @@ namespace {
     // be tied to a version and a fixed bug was reported over and over.
     // Bump this on every behaviour change; the date/time comes from
     // the compiler so it is always the real build, not something to remember.
-    constexpr const char* kProxyVersion = "v33";
+    constexpr const char* kProxyVersion = "v34";
     // What changed in this build, printed once so a reader does not have to guess
     // whether a fix is present: RT is all-or-nothing, denied modules are replaced
     // by neutral ones, memory failures explain themselves, replacement counts are
     // applied-not-found.
-    constexpr const char* kProxyBuildNotes = "BlankShader now proves itself before it is used: the driver is asked once whether it accepts the hand-written marking module, and the answer is in the log, so a refused module can no longer masquerade as 'this shader is innocent'. RayMissMode=2 answers a world-space ray direction read with the ray's own direction, which is what a hit at the fragment's origin reports";
+    constexpr const char* kProxyBuildNotes = "A ray object<->world transform now answers the IDENTITY matrix instead of the zero matrix. A zero matrix is legal SPIR-V and degenerate: OpRayQueryGetWorldToObjectKHR / GetObjectToWorldKHR transformed every light direction into (0,0,0), so a shadowed surface had no diffuse term left and read as a black cut-out while the sunlit side still lit. This is the first change that alters the numbers a lighting shader receives, not just the log";
 
     // A5: set by the device probe (below) and read by the acceleration-structure
     // bookkeeping, which is defined much later in the file. DEFINED here, not declared
@@ -4923,6 +4923,8 @@ inline bool LowerFp16Alu(const uint32_t* in, size_t n, std::vector<uint32_t>& ou
         std::unordered_map<uint32_t, uint32_t> floatWidth;    // OpTypeFloat: width
         std::unordered_map<uint32_t, uint32_t> vecOf;         // OpTypeVector: component type
         std::unordered_map<uint32_t, uint32_t> vecCount;      // OpTypeVector: component count
+        std::unordered_map<uint32_t, uint32_t> matOf;         // OpTypeMatrix: column type
+        std::unordered_map<uint32_t, uint32_t> matCols;       // OpTypeMatrix: column count
         std::unordered_map<uint32_t, bool> isPointerTo;       // OpTypePointer -> already a pointer
         std::unordered_set<uint32_t> boolTypes;               // OpTypeBool
     };
@@ -4982,6 +4984,7 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             if (I.op == 21 && I.wc >= 4) { tt.intWidth[w[1]] = w[2]; tt.intSigned[w[1]] = w[3]; }
             else if (I.op == 22 && I.wc >= 3) tt.floatWidth[w[1]] = w[2];
             else if (I.op == 23 && I.wc >= 4) { tt.vecOf[w[1]] = w[2]; tt.vecCount[w[1]] = w[3]; }
+            else if (I.op == 24 && I.wc >= 4) { tt.matOf[w[1]] = w[2]; tt.matCols[w[1]] = w[3]; }
             else if (I.op == 20 && I.wc >= 2) tt.boolTypes.insert(w[1]);
         }
         // The replacement constants are collected here and emitted just before the first
@@ -5058,9 +5061,48 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             return false;
         };
         auto constFor = [&](uint32_t typeId, int kind) -> uint32_t {
-            // kind: 0 = zero, 1 = miss distance, 2 = normal z, 3 = one third, 4 = one
+            // kind: 0 = zero, 1 = miss distance, 2 = normal z, 3 = one third, 4 = one,
+            //       6 = identity matrix
+            // A matrix is not a number, so it never reaches the numeric path below - and
+            // that used to mean OpConstantNull, i.e. the ZERO MATRIX. A zero matrix is
+            // legal SPIR-V and completely degenerate as a transform: every vector it is
+            // applied to becomes zero. OpRayQueryGetWorldToObjectKHR / GetObjectToWorldKHR
+            // are exactly such transforms, so a shader that converts its light or
+            // ambient direction through one got a zero direction and returned black.
+            // The honest stand-in is the identity: "the two spaces coincide", which turns
+            // a transform into a no-op instead of into a hole.
+            const uint64_t mkey = (static_cast<uint64_t>(typeId) << 32) | static_cast<uint32_t>(kind);
+            auto mit = tt.matOf.find(typeId);
+            if (mit != tt.matOf.end()) {
+                auto cached = constCache.find(mkey);
+                if (cached != constCache.end()) return cached->second;
+                const uint32_t colType = mit->second, cols = tt.matCols[typeId];
+                auto cv = tt.vecOf.find(colType);
+                if (cv == tt.vecOf.end()) return 0;
+                const uint32_t compTy = cv->second, rows = tt.vecCount[colType];
+                std::vector<uint32_t> colIds;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    std::vector<uint32_t> comps;
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        uint32_t sid = 0;
+                        if (!emitScalarConst(compTy, (r == c) ? 4 : 0, sid)) return 0;
+                        comps.push_back(sid);
+                    }
+                    const uint32_t cid = bound++;
+                    constEmit.push_back(((3u + rows) << 16) | 44u);       // OpConstantComposite %v4
+                    constEmit.push_back(colType); constEmit.push_back(cid);
+                    for (uint32_t x : comps) constEmit.push_back(x);
+                    colIds.push_back(cid);
+                }
+                const uint32_t mid = bound++;
+                constEmit.push_back(((3u + cols) << 16) | 44u);           // OpConstantComposite %mat
+                constEmit.push_back(typeId); constEmit.push_back(mid);
+                for (uint32_t x : colIds) constEmit.push_back(x);
+                constCache[mkey] = mid;
+                return mid;
+            }
             if (!IsNumericValue(tt, typeId)) return 0;
-            const uint64_t key = (static_cast<uint64_t>(typeId) << 32) | static_cast<uint32_t>(kind);
+            const uint64_t key = mkey;
             auto it = constCache.find(key);
             if (it != constCache.end()) return it->second;
             std::vector<uint32_t> w;
@@ -5127,7 +5169,8 @@ inline bool StripRayQuery(const uint32_t* in, size_t n, std::vector<uint32_t>& o
             // Direction and origin are forwarded from the initialiser in pass 2b, never
             // built here; these never reach this function.
             case 6027: case 6028: case 6029: case 6030: return 0;
-            case 6031: case 6032: return 0;   // matrices: no constant, falls back to Null
+            // Object<->world transforms: the identity, NOT a zero matrix. See constFor.
+            case 6031: case 6032: return 6;
             default: return 0;
             }
         };
@@ -8005,6 +8048,28 @@ if (si.rewritten) return std::string();
     // and force remaining modern shaders/pipelines to FAKE so the game can reach the menu.
     volatile LONG g_driverCrashCount = 0;
 
+    // SEH around a C++ frame is not something the compiler can make safe: if the driver
+    // throws, __try/__except unwinds through destructors that were never written for it.
+    // The shader-module path builds strings and vectors, so its protected call gets a frame
+    // of its own - POD arguments in, a bare result out, no objects alive across __try.
+    typedef VkResult (*RawCreateShaderModuleFn)(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule*);
+
+    inline bool RawCreateShaderModuleSafe(RawCreateShaderModuleFn fn, VkDevice device,
+                                          const VkShaderModuleCreateInfo* ci, VkShaderModule* out,
+                                          VkResult* outResult) noexcept {
+#ifdef _MSC_VER
+        __try {
+            *outResult = fn(device, ci, nullptr, out);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+#else
+        *outResult = fn(device, ci, nullptr, out);
+        return true;
+#endif
+    }
+
     // Execute a protected driver call while measuring lock wait separately from driver time.
     template<class F> bool DriverCallWithLock(F&& f, SRWLOCK* lockPtr, bool takeLock, const char* kind) {
         const ULONGLONG waitStart = GetTickCount64();
@@ -8085,26 +8150,40 @@ if (si.rewritten) return std::string();
         // Without it a refused module looks exactly like "the shader is innocent" - the
         // surface stays as it was and the experiment answers nothing. The result says
         // which of the two happened, and the module handle is destroyed again.
-        static volatile LONG probeState = 0;   // 0 = not asked, 1 = ok, 2 = refused
-        if (probeState == 0) {
+        // 0 = not asked, -1 = being asked right now, 1 = ok, 2 = refused.
+        // The sentinel matters: the game creates shaders from several threads, so with a
+        // plain 0-check the probe ran once per thread - seven times in the v33 log, each
+        // one handing the driver a module it cannot survive.
+        static volatile LONG probeState = 0;
+        if (InterlockedCompareExchange(&probeState, -1, 0) == 0) {
             VkShaderModuleCreateInfo pci{};
             pci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
             pci.codeSize = bytes;
             pci.pCode = code;
             VkShaderModule probe = VK_NULL_HANDLE;
-            VkResult pr = VK_ERROR_UNKNOWN;
-            const bool ran = g_spvCfg.catchDriverCrash ? SehRun([&]() { pr = real(device, &pci, nullptr, &probe); })
-                                                       : (pr = real(device, &pci, nullptr, &probe), true);
+            VkResult pr = VK_SUCCESS;
+            const bool ran = RawCreateShaderModuleSafe((RawCreateShaderModuleFn)real, device, &pci, &probe, &pr);
+            // A fault inside the driver is not a refusal and must not be printed as one:
+            // "result=-13" was the initialiser, not the driver's answer, and it hid the
+            // only fact that matters - the crash guard tripped, i.e. this driver does not
+            // merely dislike the module, it dies on it.
             const bool accepted = ran && pr == VK_SUCCESS && probe != VK_NULL_HANDLE;
             if (probe != VK_NULL_HANDLE) {
                 auto destroy = RealExport<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
                 if (destroy) destroy(device, probe, nullptr);
             }
             if (!accepted) {
-                LogLine("SPIRV: BlankShader CANNOT WORK on this driver: it refused the hand-written %s module "
-                    "(result=%d, driverCallRan=%d, %zu bytes). Every hash below will therefore be passed through "
-                    "UNCHANGED, and \"the surface did not turn pink\" means nothing about that shader.",
-                    kill ? "discard" : "pink", (int)pr, ran ? 1 : 0, bytes);
+                if (!ran)
+                    LogLine("SPIRV: BlankShader OFF for this run - the driver FAULTED inside vkCreateShaderModule while "
+                        "being handed the hand-written %s module (%zu bytes). The fault was caught, nothing crashed, but a "
+                        "module this driver dies on cannot be used as a colour marker. Marking is disabled for the whole "
+                        "run, so every \"did not turn pink\" answer below is meaningless.",
+                        kill ? "discard" : "pink", bytes);
+                else
+                    LogLine("SPIRV: BlankShader OFF for this run - the driver returned %d (0x%X) instead of a module for the "
+                        "hand-written %s module (%zu bytes). Marking is disabled for the whole run, so every \"did not turn "
+                        "pink\" answer below is meaningless.",
+                        (int)pr, (unsigned)(uint32_t)pr, kill ? "discard" : "pink", bytes);
             } else {
                 LogLine("SPIRV: BlankShader: the driver accepted the hand-written %s module - marking is live",
                     kill ? "discard" : "pink");
